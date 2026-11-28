@@ -2,6 +2,12 @@ import type { CSSProperties } from 'react'
 import type { Repair } from './api'
 import { useStageSocket } from './hooks/useStageSocket'
 
+declare global {
+  interface Window {
+    clearStageOverlay?: { cycleDisplay: () => void }
+  }
+}
+
 const WAVE_HEIGHTS = [18, 32, 48, 27, 60, 44, 72, 51, 81, 67, 39, 61, 45, 29, 17]
 
 export function Waveform({ active = false, small = false }: { active?: boolean; small?: boolean }) {
@@ -25,14 +31,23 @@ export function RepairStrip({ repair }: { repair: Repair }) {
 
 export function Stage() {
   const { snapshot } = useStageSocket('stage')
+  const overlay = window.clearStageOverlay
   return (
-    <main className="stage-page">
+    <main className={overlay ? 'stage-page overlay-page' : 'stage-page'}>
       <section
         className={'stage-card' + (snapshot.compact ? ' stage-compact' : '')}
         aria-label="ClearStage audience display"
         style={{ '--hud-opacity': snapshot.opacity } as CSSProperties}
       >
-        <header className="stage-header"><span className="stage-mark" />ClearStage<Waveform active={snapshot.speaking} small /></header>
+        <header className="stage-header">
+          <span className="stage-mark" />ClearStage<Waveform active={snapshot.speaking} small />
+          {overlay && (
+            <button className="stage-display-button" type="button" onClick={overlay.cycleDisplay}
+              aria-label="Move to next display" title="Move to next display (⌘⌥⇧H)">
+              <span aria-hidden="true" />
+            </button>
+          )}
+        </header>
         <div className="stage-content" aria-live="polite">
           {snapshot.latest_sentence
             ? <p className="stage-sentence" dir="auto">{snapshot.latest_sentence}</p>

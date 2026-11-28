@@ -71,9 +71,9 @@ def benchmark(target: Language, args: argparse.Namespace) -> int:
         print(f"{key.upper():<8} {cold_ms:>9} {statistics.median(runs):>16} {min(runs):>8}–{max(runs)}")
 
     success = all(result.confidence != "low" and playable for result, playable in measurements)
-    if target == "uz":
+    if target == "uz" and args.uzbek_sample:
         uzbek_clip = browser_audio(decode_pcm(args.uzbek_sample.read_bytes()), "mp4")
-        result = pipeline.process(uzbek_clip, PhraseOptions(target_language="uz"))
+        result = pipeline.process(uzbek_clip, PhraseOptions(target_language="uz", source_language="auto"))
         print(f"Uzbek MP4 input smoke check: language={result.detected_language}, confidence={result.confidence}")
         print(f"Uzbek transcript: {result.raw_transcript}")
         success &= result.detected_language == "uz" and result.confidence != "low"
@@ -83,15 +83,15 @@ def benchmark(target: Language, args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sample", type=Path, default=DEMO_CACHE / "act-2.mp3")
-    parser.add_argument("--uzbek-sample", type=Path, default=DEMO_CACHE / "act-3.mp3")
+    parser.add_argument("--uzbek-sample", type=Path, help="Also check automatic detection of a separate Uzbek input sample")
     parser.add_argument("--slide-context", default="ClearStage, studio voice, slide summary")
     parser.add_argument("--warm-runs", type=int, default=5)
     parser.add_argument("--target", choices=("en", "uz"), help="Run just one target in this process")
     args = parser.parse_args()
     if args.warm_runs < 1:
         parser.error("--warm-runs must be at least 1")
-    for sample in (args.sample, args.uzbek_sample) if args.target != "en" else (args.sample,):
-        if not sample.is_file():
+    for sample in (args.sample, args.uzbek_sample):
+        if sample is not None and not sample.is_file():
             parser.error(f"No audio sample at {sample}. Build the demo cache or supply a sample path.")
 
     if args.target:
@@ -101,9 +101,11 @@ def main() -> int:
     for target in ("en", "uz"):
         command = [
             sys.executable, "-m", "backend.test_pipeline", "--target", target,
-            "--sample", str(args.sample), "--uzbek-sample", str(args.uzbek_sample),
+            "--sample", str(args.sample),
             "--warm-runs", str(args.warm_runs), "--slide-context", args.slide_context,
         ]
+        if target == "uz" and args.uzbek_sample:
+            command.extend(("--uzbek-sample", str(args.uzbek_sample)))
         statuses.append(subprocess.run(command, check=False).returncode)
     return int(any(statuses))
 

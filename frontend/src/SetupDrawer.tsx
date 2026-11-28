@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { ENGINES, PROFILES, TONES, VOICES, type Settings, type StageSnapshot } from './api'
+import { ENGINES, INPUT_LANGUAGES, PROFILES, TONES, VOICES, type Settings, type StageSnapshot } from './api'
 
 type Props = {
   open: boolean
@@ -62,6 +62,8 @@ export function SetupDrawer({ open, onClose, settings, change, stage, changeStag
         </section>
         <section className="drawer-section">
           <h3>Voice and language</h3>
+          <SelectField label="Spoken language" value={settings.sourceLanguage} choices={INPUT_LANGUAGES}
+            change={value => change('sourceLanguage', value)} />
           <SelectField label="Voice preset" value={settings.voice} choices={VOICES} change={value => change('voice', value)} />
           <SelectField label="Tone" value={settings.tone} choices={TONES} change={value => change('tone', value)} />
           <SelectField label="TTS engine" value={settings.engine} choices={ENGINES} change={value => change('engine', value)} />

@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 Language = Literal["en", "ru", "uz"]
+SourceLanguage = Literal["en", "ru", "uz", "auto"]
 VoicePreset = Literal["keynote_male", "warm_female", "british_studio", "local_auto"]
 Tone = Literal["natural", "keynote", "simple"]
 Engine = Literal["omnivoice", "edge"]
@@ -26,6 +27,7 @@ class PhraseOptions(BaseModel):
 
     voice_assist: bool = False
     target_language: Language = "en"
+    source_language: SourceLanguage | None = None
     voice_preset: VoicePreset = "keynote_male"
     tone: Tone = "natural"
     tts_engine: Engine = "omnivoice"

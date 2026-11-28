@@ -3,12 +3,14 @@
 Run from the workspace root with .venv/bin/python -m backend.build_demo_cache.
 """
 
+import argparse
 import asyncio
+import base64
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .config import DEMO_CACHE
-from .demo import PRESETS
+from .demo import PRESETS, play_demo
 from .schemas import ModelPhrase, PhraseResult, Timings
 from .tts_service import SpeechSynthesizer
 
@@ -84,5 +86,23 @@ async def build() -> None:
         print(f"Wrote {name} ({len(content):,} bytes)")
 
 
+def verify() -> None:
+    from .ai_service import decode_pcm
+
+    for preset, (_, script) in zip(PRESETS, SCRIPT, strict=True):
+        result = play_demo(preset)
+        if result.confidence == "low" or result.translated_text != script.translated_text:
+            raise ValueError(f"{preset.id} does not match its demo script")
+        if preset.voice_assist:
+            if not result.audio_base64 or not decode_pcm(base64.b64decode(result.audio_base64, validate=True)).any():
+                raise ValueError(f"{preset.id} has no playable audio")
+        print(f"Verified {preset.id} ({'MP3' if preset.voice_assist else 'silent'})")
+
+
 if __name__ == "__main__":
-    asyncio.run(build())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify", action="store_true", help="Verify the bundled acts without network access")
+    if parser.parse_args().verify:
+        verify()
+    else:
+        asyncio.run(build())

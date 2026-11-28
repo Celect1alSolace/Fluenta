@@ -140,7 +140,7 @@ async def read_phrase(request: Request) -> tuple[bytes, PhraseOptions]:
                 raise UploadTooLarge("Audio request is too large")
             yield chunk
 
-    parser = MultiPartParser(request.headers, bounded_stream(), max_files=1, max_fields=8, max_part_size=16 * 1024)
+    parser = MultiPartParser(request.headers, bounded_stream(), max_files=1, max_fields=9, max_part_size=16 * 1024)
     try:
         form = await parser.parse()
     except UploadTooLarge as exc:

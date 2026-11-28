@@ -232,6 +232,30 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
   font-weight: 720;
 }
 .stage-header .waveform { margin-inline-start: auto; }
+:root:has(.overlay-page), .stage-page.overlay-page { background: transparent; }
+.stage-page.overlay-page { padding: 0; align-items: stretch; }
+.overlay-page .stage-card { flex-basis: 100%; max-height: 100dvh; border-radius: 13px; box-shadow: none; }
+.stage-display-button {
+  -webkit-app-region: no-drag;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid #a8d0aa40;
+  border-radius: 6px;
+  color: #e6f0e5;
+  opacity: 0.5;
+}
+.stage-display-button:hover, .stage-display-button:focus-visible { opacity: 1; background: #a8d0aa20; }
+.stage-display-button span { width: 13px; height: 9px; border: 1px solid currentColor; border-radius: 2px; position: relative; }
+.stage-display-button span::after {
+  content: "";
+  position: absolute;
+  inset: 3px -4px -4px 5px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  border-radius: 2px;
+}
 .stage-content { container-type: inline-size; display: grid; gap: 0.85rem; padding: 1.2rem 1.35rem 1.39rem; }
 .stage-sentence { font-size: clamp(2rem, 7.1cqi, 2.625rem); line-height: 1.18; letter-spacing: -0.035em; font-weight: 680; overflow-wrap: anywhere; }
 .stage-empty { color: #c0cfc3; font-size: 1rem; }

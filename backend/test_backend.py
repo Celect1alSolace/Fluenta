@@ -66,6 +66,15 @@ class ModelTests(unittest.TestCase):
             Pipeline().transcribe(pcm, "")
         self.assertEqual(transcribe.call_args.args[0], WHISPER_FULL)
 
+    def test_whisper_defaults_to_english_and_accepts_source_overrides(self):
+        pcm = np.zeros(SAMPLE_RATE, dtype=np.int16)
+        with patch.dict("os.environ", clear=True), patch("backend.ai_service.whisper_decode") as decode:
+            pipeline = Pipeline()
+            pipeline.transcribe(pcm, "")
+            pipeline.transcribe(pcm, "", "ru")
+            pipeline.transcribe(pcm, "", "auto")
+        self.assertEqual([call.args[3] for call in decode.call_args_list], ["en", "ru", None])
+
     def test_silence_and_a_clap_do_not_reach_whisper(self):
         silence = np.zeros(SAMPLE_RATE, dtype=np.int16)
         clap = silence.copy()
@@ -92,7 +101,7 @@ class ModelTests(unittest.TestCase):
         messages = tokenizer.apply_chat_template.call_args.args[0]
         self.assertEqual(json.loads(messages[1]["content"])["recent_bullets"], options.recent_bullets[-3:])
 
-    def test_same_language_null_translation_reuses_clarified_text(self):
+    def test_english_output_reuses_the_single_english_sentence(self):
         pipeline = Pipeline()
         pipeline.qwen = (object(), Mock())
         payload = json.loads(VALID_PHRASE)
@@ -100,8 +109,12 @@ class ModelTests(unittest.TestCase):
         generate = Mock(return_value=json.dumps(payload))
         with patch.dict(sys.modules, {"mlx_lm": SimpleNamespace(generate=generate, load=Mock())}):
             same_language = pipeline.clarify(payload["clarified_text"], "en", PhraseOptions())
+            translated_to_english = pipeline.clarify("Текст", "ru", PhraseOptions())
+            messages = pipeline.qwen[1].apply_chat_template.call_args.args[0]
             missing_translation = pipeline.clarify(payload["clarified_text"], "en", PhraseOptions(target_language="uz"))
         self.assertEqual(same_language.translated_text, payload["clarified_text"])
+        self.assertEqual(translated_to_english.translated_text, payload["clarified_text"])
+        self.assertIn("Always set translated_text to null for English output.", messages[0]["content"])
         self.assertEqual(missing_translation.confidence, "low")
 
 
@@ -121,7 +134,7 @@ class APITests(unittest.TestCase):
         audio = decode_pcm(ENGLISH_SAMPLE.read_bytes())
         transcribed = Transcript("ClearStage reads my words aloud.", "en", 0.01, -0.15)
         with (
-            patch.object(Pipeline, "transcribe", return_value=transcribed),
+            patch.object(Pipeline, "transcribe", return_value=transcribed) as transcribe,
             patch.object(Pipeline, "clarify", return_value=parse_model_phrase(VALID_PHRASE)),
             patch.object(Pipeline, "synthesize", side_effect=RuntimeError("simulated TTS error")),
             self.assertLogs("backend.ai_service", level="ERROR"),
@@ -130,7 +143,11 @@ class APITests(unittest.TestCase):
                 response = self.client.post(
                     "/api/process-audio",
                     files={"audio": (f"phrase.{container}", browser_audio(audio, container), f"audio/{container}")},
-                    data={"voice_assist": "true", "target_language": "uz", "recent_bullets": '["First bullet"]'},
+                    data={
+                        "voice_assist": "true", "target_language": "uz", "source_language": "ru",
+                        "recent_bullets": '["First bullet"]', "slide_context": "ClearStage", "tone": "natural",
+                        "speaker_profile": '{"preset":"braces"}', "tts_engine": "omnivoice", "voice_preset": "keynote_male",
+                    },
                 )
                 self.assertEqual(response.status_code, 200, response.text)
                 parsed = response.json()
@@ -138,6 +155,7 @@ class APITests(unittest.TestCase):
                 self.assertEqual(parsed["summary_bullet"], "Words read aloud.")
                 self.assertIsNone(parsed["audio_base64"])
                 self.assertIsNone(parsed["audio_mime"])
+                self.assertEqual(transcribe.call_args.args[2], "ru")
 
     def test_invalid_uploads(self):
         path = "/api/process-audio"

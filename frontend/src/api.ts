@@ -1,4 +1,5 @@
 export const LANGUAGES = { en: 'English', ru: 'Russian', uz: 'Uzbek' } as const
+export const INPUT_LANGUAGES = { default: 'Server default', en: 'English', ru: 'Russian', auto: 'Auto-detect' } as const
 export const VOICES = {
   keynote_male: 'Keynote Male',
   warm_female: 'Warm Female',
@@ -16,6 +17,7 @@ export type Timings = { ai: number; tts: number; total: number }
 
 export type Settings = {
   language: Language
+  sourceLanguage: keyof typeof INPUT_LANGUAGES
   voiceAssist: boolean
   voice: keyof typeof VOICES
   tone: keyof typeof TONES
@@ -30,6 +32,7 @@ export type Settings = {
 export const DEFAULT_SETTINGS: Settings = {
   voiceAssist: false,
   language: 'en',
+  sourceLanguage: 'default',
   voice: 'keynote_male',
   tone: 'natural',
   engine: 'omnivoice',
@@ -105,6 +108,7 @@ export function processAudio(audio: Blob, settings: Settings, bullets: string[],
   form.set('audio', audio, audio.type.startsWith('audio/mp4') ? 'phrase.mp4' : 'phrase.webm')
   form.set('voice_assist', String(settings.voiceAssist))
   form.set('target_language', settings.language)
+  if (settings.sourceLanguage !== 'default') form.set('source_language', settings.sourceLanguage)
   form.set('voice_preset', settings.voice)
   form.set('tone', settings.tone)
   form.set('tts_engine', settings.engine)
