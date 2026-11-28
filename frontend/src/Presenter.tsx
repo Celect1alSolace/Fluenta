@@ -1,0 +1,309 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  DEFAULT_SETTINGS, ENGINES, LANGUAGES, VOICES, getPresets, playPreset, processAudio,
+  type Confidence, type DemoPreset, type Language, type Phrase, type Repair, type Settings, type Timings,
+} from './api'
+import { SelectField, SetupDrawer } from './SetupDrawer'
+import { RepairStrip, Waveform } from './Stage'
+import { RETRY_MESSAGE, useAudioRecorder, type Playback } from './hooks/useAudioRecorder'
+import { useHealth } from './hooks/useHealth'
+import { useShortcuts } from './hooks/useShortcuts'
+import { useStageSocket } from './hooks/useStageSocket'
+
+const LANGUAGE_OPTIONS = Object.keys(LANGUAGES) as Language[]
+
+function BrandMark() {
+  return <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
+}
+
+function MicGlyph() {
+  return <span className="mic-glyph" aria-hidden="true"><i /></span>
+}
+
+function TimingsPanel({ timings }: { timings: Timings | null }) {
+  return (
+    <dl className="timings" aria-label="Last phrase timings">
+      {(['ai', 'tts', 'total'] as const).map(metric => (
+        <div key={metric}>
+          <dt>{metric === 'total' ? 'Total' : metric.toUpperCase()}</dt>
+          <dd>{timings ? timings[metric].toLocaleString() : '—'} <small>ms</small></dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+export function Presenter() {
+  const stage = useStageSocket('presenter')
+  const health = useHealth()
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS)
+  const [setup, setSetup] = useState(false)
+  const [demoVisible, setDemoVisible] = useState(false)
+  const [presets, setPresets] = useState<DemoPreset[]>([])
+  const [demoError, setDemoError] = useState<string | null>(null)
+  const [message, setMessage] = useState<string | null>(null)
+  const [telemetry, setTelemetry] = useState<Timings | null>(null)
+  const [confidence, setConfidence] = useState<Confidence | null>(null)
+  const [demoTitle, setDemoTitle] = useState<string | null>(null)
+  const [repairRequested, setRepairRequested] = useState(false)
+  const lastRepair = useRef<Repair | null>(null)
+  const [history, setHistory] = useState<string[] | null>(null)
+  const [copied, setCopied] = useState(false)
+  const bullets = history ?? stage.snapshot.bullets
+  const showRepair = repairRequested || stage.snapshot.repair !== null
+  const ready = !!health && health.status !== 'warming' &&
+    health.models_loaded.whisper.status === 'ready' && health.models_loaded.qwen.status === 'ready'
+
+  function change<K extends keyof Settings>(key: K, value: Settings[K]) {
+    setSettings(previous => ({ ...previous, [key]: value }))
+  }
+
+  function accept(result: Phrase, withVoice: boolean, demo: string | null): Playback | null {
+    setTelemetry(result.latency_ms)
+    setConfidence(result.confidence)
+    setDemoTitle(demo)
+    const sentence = result.translated_text ?? result.clarified_text
+    if (result.confidence === 'low' || !sentence) {
+      setMessage(RETRY_MESSAGE)
+      return null
+    }
+
+    const raw = result.raw_transcript.trim().slice(0, 600)
+    lastRepair.current = raw && result.clarified_text ? { raw, clarified: result.clarified_text } : null
+    if (result.summary_bullet) {
+      const bullet = result.summary_bullet
+      const existing = stage.snapshotRef.current.bullets
+      setHistory(previous => [...(previous ?? existing), bullet])
+      setCopied(false)
+    }
+    stage.update(previous => ({
+      ...previous,
+      latest_sentence: sentence,
+      bullets: result.summary_bullet ? [...previous.bullets, result.summary_bullet].slice(-5) : previous.bullets,
+      speaking: false,
+      repair: showRepair ? lastRepair.current : null,
+    }))
+    if (!withVoice) return null
+    if (!result.audio_base64 || !result.audio_mime) {
+      setMessage('Voice is unavailable for this phrase. The text is on Stage.')
+      return null
+    }
+    return {
+      base64: result.audio_base64,
+      mime: result.audio_mime,
+      setSpeaking: speaking => stage.update(previous => ({ ...previous, speaking })),
+    }
+  }
+
+  const recorder = useAudioRecorder({
+    mode: settings.capture,
+    sensitivity: settings.sensitivity,
+    ready,
+    process: async (audio, signal) => {
+      const result = await processAudio(audio, settings, stage.snapshotRef.current.bullets, signal)
+      if (signal.aborted) return null
+      return accept(result, settings.voiceAssist, null)
+    },
+    setMessage,
+  })
+  const busy = recorder.phase === 'processing' || recorder.phase === 'playing' || recorder.phase === 'cooldown'
+  const micMuted = recorder.phase === 'playing' || recorder.phase === 'cooldown'
+
+  function toggleRepair() {
+    const previous = stage.snapshotRef.current.repair
+    if (previous) lastRepair.current = previous
+    setRepairRequested(!showRepair)
+    stage.update(state => ({ ...state, repair: showRepair ? null : lastRepair.current }))
+  }
+
+  useShortcuts({
+    pressMic: () => { if (!setup) recorder.press() },
+    releaseMic: recorder.release,
+    cancelHeldMic: recorder.cancelHeld,
+    toggleVoice: () => { if (!setup) setSettings(previous => ({ ...previous, voiceAssist: !previous.voiceAssist })) },
+    selectLanguage: language => { if (!setup) change('language', language) },
+    toggleRepair: () => { if (!setup) toggleRepair() },
+    toggleDemo: () => { if (!setup) setDemoVisible(previous => !previous) },
+  })
+
+  useEffect(() => {
+    if (!demoVisible) return
+    const controller = new AbortController()
+    void getPresets(controller.signal).then(list => {
+      setPresets(list)
+      setDemoError(null)
+    }).catch(() => {
+      if (!controller.signal.aborted) setDemoError('Could not load the offline demo presets.')
+    })
+    return () => controller.abort()
+  }, [demoVisible])
+
+  function demo(preset: DemoPreset) {
+    void recorder.run(async signal => {
+      const result = await playPreset(preset.id, signal)
+      return signal.aborted ? null : accept(result, preset.voice_assist, preset.title)
+    })
+  }
+
+  function markdown() {
+    return '# ClearStage summary\n\n' + bullets.map(bullet => '- ' + bullet.replace(/\r?\n/g, ' ')).join('\n') + '\n'
+  }
+
+  async function copySummary() {
+    try {
+      await navigator.clipboard.writeText(markdown())
+      setCopied(true)
+    } catch {
+      setMessage('Could not copy the summary. You can export it as Markdown.')
+    }
+  }
+
+  function exportSummary() {
+    const url = URL.createObjectURL(new Blob([markdown()], { type: 'text/markdown;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'clearstage-summary.md'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  const backendLabel = health === undefined ? 'Connecting' : health === null ? 'Backend offline' :
+    health.status === 'warming' ? 'Models warming' : ready ? 'Local AI ready' : 'Models unavailable'
+  const captureLabel = micMuted ? 'Speaker Playing — Mic Muted' : recorder.phase === 'processing' ? 'Processing phrase' :
+    recorder.phase === 'recording' ? 'Recording' : recorder.phase === 'listening' ? 'Listening for speech' :
+    recorder.mic === 'requesting' ? 'Waiting for mic permission' : recorder.mic === 'ready' ? 'Mic ready' : 'Mic off'
+  const captureButton = settings.capture === 'vad' ? (recorder.autoArmed ? 'Stop listening' : 'Start listening') :
+    recorder.phase === 'recording' ? 'Stop recording' : 'Start recording'
+  const captureHint = settings.capture === 'vad' ? 'Speak naturally and pause to send.' :
+    settings.capture === 'hold' ? 'Hold Space or use the microphone button.' : 'Press Space to start and stop.'
+  const stageStatus = stage.connected ? 'Stage connected' : 'Stage reconnecting'
+
+  return (
+    <div className="presenter">
+      <header className="app-header">
+        <div className="layout-width flex flex-wrap items-center justify-between gap-3">
+          <div className="brand"><BrandMark /><span>ClearStage</span></div>
+          <div className="header-actions flex flex-wrap items-center gap-2">
+            <span className={'status-chip' + (ready ? ' is-ready' : '')}><i />{backendLabel}</span>
+            <button className="button secondary" type="button" onClick={() => setSetup(true)}>Setup</button>
+            <a className="button secondary" href="/stage" target="_blank" rel="noopener noreferrer">Open Stage</a>
+          </div>
+        </div>
+      </header>
+
+      <main className="layout-width presenter-main">
+        <div className="page-heading">
+          <div>
+            <h1>Presenter</h1>
+            <p>Keep this view on your laptop. Put Stage on the projector.</p>
+          </div>
+          <span className={'status-chip' + (stage.connected ? ' is-ready' : '')}><i />{stageStatus}</span>
+        </div>
+
+        <div className="work-grid">
+          <div className="stack">
+            <section className="panel capture-panel" aria-labelledby="capture-heading">
+              <header className="card-heading">
+                <h2 id="capture-heading">Microphone</h2>
+                <span className={'status-chip capture-status phase-' + recorder.phase}><i />{captureLabel}</span>
+              </header>
+              <div className="capture-control">
+                <Waveform active={recorder.phase === 'recording' || recorder.phase === 'listening'} />
+                <button className={'mic-button' + (recorder.phase === 'recording' ? ' mic-recording' : '')}
+                  type="button" aria-label={captureButton} onClick={recorder.click}
+                  disabled={busy || recorder.mic === 'requesting' || (!ready && recorder.phase !== 'recording' && !recorder.autoArmed)}>
+                  <MicGlyph />
+                </button>
+                <span className="capture-action">{busy ? captureLabel : captureButton}</span>
+                <p>{captureHint}</p>
+              </div>
+              <div className="capture-message" role="status">{message}</div>
+            </section>
+
+            <section className="panel output-panel" aria-labelledby="output-heading">
+              <header className="card-heading">
+                <h2 id="output-heading">Voice and translation</h2>
+                <button className={'voice-switch' + (settings.voiceAssist ? ' switch-on' : '')} type="button"
+                  role="switch" aria-checked={settings.voiceAssist} onClick={() => change('voiceAssist', !settings.voiceAssist)}>
+                  <span className="switch-track" aria-hidden="true" /><span>Voice Assist</span>
+                  <kbd aria-hidden="true">V</kbd>
+                </button>
+              </header>
+              <div className="output-controls">
+                <div className="field">
+                  <span>Output language</span>
+                  <div className="language-buttons" role="group" aria-label="Output language">
+                    {LANGUAGE_OPTIONS.map((language, index) => (
+                      <button key={language} type="button" aria-pressed={settings.language === language}
+                        aria-label={LANGUAGES[language]} onClick={() => change('language', language)}>
+                        {language.toUpperCase()}<kbd aria-hidden="true">{index + 1}</kbd>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <SelectField label="Voice preset" value={settings.voice} choices={VOICES} change={value => change('voice', value)} />
+              </div>
+              <div className="engine-label"><i className={settings.engine === 'edge' ? 'online' : ''} />{ENGINES[settings.engine]}</div>
+            </section>
+          </div>
+
+          <div className="stack">
+            <section className="panel feed-panel" aria-labelledby="feed-heading">
+              <header className="card-heading">
+                <h2 id="feed-heading">Stage feed</h2>
+                <button className="button secondary repair-button" type="button" aria-pressed={showRepair} onClick={toggleRepair}>
+                  Before / after <kbd aria-hidden="true">R</kbd>
+                </button>
+              </header>
+              <div className="feed-preview">
+                {stage.snapshot.latest_sentence ? (
+                  <p className="feed-sentence" dir="auto">{stage.snapshot.latest_sentence}</p>
+                ) : <p className="muted">The latest accepted phrase will appear here.</p>}
+                {stage.snapshot.repair && <RepairStrip repair={stage.snapshot.repair} />}
+              </div>
+              <TimingsPanel timings={telemetry} />
+              {(demoTitle || (confidence && confidence !== 'low')) && (
+                <div className="feed-meta">
+                  {demoTitle ? <span className="demo-tag">Demo · {demoTitle}</span> :
+                    <span className="muted">{confidence === 'high' ? 'High confidence' : 'Medium confidence'}</span>}
+                </div>
+              )}
+            </section>
+
+            <section className="panel summary-panel" aria-labelledby="summary-heading">
+              <header className="card-heading">
+                <h2 id="summary-heading">Session summary</h2>
+                <div className="flex flex-wrap gap-2">
+                  <button className="button secondary" type="button" disabled={!bullets.length} onClick={() => { void copySummary() }}>{copied ? 'Copied' : 'Copy'}</button>
+                  <button className="button secondary" type="button" disabled={!bullets.length} onClick={exportSummary}>Export .md</button>
+                </div>
+              </header>
+              {bullets.length ? (
+                <ul className="summary-list">{bullets.map((bullet, index) => <li key={index} dir="auto">{bullet}</li>)}</ul>
+              ) : <p className="muted">Summary bullets appear as you speak.</p>}
+            </section>
+          </div>
+        </div>
+
+        {demoVisible && (
+          <section className="panel demo-panel" aria-labelledby="demo-heading">
+            <header className="card-heading"><h2 id="demo-heading">Offline Demo</h2><span className="muted">Cached playback</span></header>
+            {demoError && <p role="status">{demoError}</p>}
+            {!demoError && !presets.length && <p className="muted">Loading demo presets…</p>}
+            <div className="demo-actions">
+              {presets.map((preset, index) => (
+                <button className="button secondary" type="button" key={preset.id} disabled={busy} onClick={() => demo(preset)}>
+                  <span>Act {index + 1}</span>{preset.title}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+      </main>
+
+      <SetupDrawer open={setup} onClose={() => setSetup(false)} settings={settings} change={change}
+        stage={stage.snapshot} changeStage={changes => stage.update(previous => ({ ...previous, ...changes }))}
+        repairVisible={showRepair} toggleRepair={toggleRepair} edgeVersion={health?.edge_tts_version} />
+    </div>
+  )
+}

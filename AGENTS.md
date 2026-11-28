@@ -1,6 +1,6 @@
 # ClearStage
 
-ClearStage is a local Apple Silicon speech assistant for a presenter and an HDMI audience. The approved implementation sequence stops after Phase 1 for review of real EN and UZ measurements before any frontend work.
+ClearStage is a local Apple Silicon speech assistant for a presenter and an HDMI audience. Phase 2 ends at the frontend build and WebSocket check for live microphone rehearsal.
 
 ## Project map
 
@@ -8,12 +8,14 @@ ClearStage is a local Apple Silicon speech assistant for a presenter and an HDMI
 - `backend/ai_service.py` owns decoding, Whisper, Qwen, and confidence gating.
 - `backend/tts_service.py` provides offline OmniVoice and explicitly selected online Edge TTS.
 - `backend/demo_cache/` holds three prerecorded acts. Rebuild them with `.venv/bin/python -m backend.build_demo_cache`.
-- Phase 2 adds the Chrome Presenter and Stage. Phase 3 adds the Electron overlay.
+- `frontend/` contains the React Presenter at `/` and audience HUD at `/stage`. Vite proxies the local API and WebSocket.
+- Phase 3 adds the Electron overlay.
 
 ## Run and verify
 
 - `./start.sh --setup --backend-only` installs dependencies and downloads both Whisper checkpoints, Qwen, and OmniVoice.
 - `./start.sh --backend-only` launches the local API and warms the models. Set `WHISPER_VARIANT=full` to force standard Whisper for comparisons. When the presenter speaks a known language, set `WHISPER_SOURCE_LANGUAGE=en`, `ru`, or `uz` to bypass automatic source-language detection.
+- `npm --prefix frontend ci` installs the locked frontend dependencies. Run `npm --prefix frontend run dev` to serve localhost port 5173 or `npm --prefix frontend run build` to type-check and build.
 - `.venv/bin/python -m unittest backend.test_backend` checks backend contracts without loading models.
 - `.venv/bin/python -m backend.test_pipeline` benchmarks both target languages. Use `--sample` and `--uzbek-sample` to measure recordings from rehearsal.
 
