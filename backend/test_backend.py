@@ -11,7 +11,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from .ai_service import Pipeline, Transcript, decode_pcm, parse_model_phrase
+from .ai_service import Pipeline, Transcript, decode_pcm, parse_model_phrase, verbatim_text
 from .config import DEMO_CACHE, MAX_UPLOAD_BYTES, ORIGIN, SAMPLE_RATE, WHISPER_FULL, WHISPER_QUANTIZED
 from .main import app
 from .schemas import PhraseOptions
@@ -22,21 +22,36 @@ VALID_PHRASE = json.dumps(
     {
         "clarified_text": "ClearStage reads my words aloud.",
         "translated_text": "ClearStage so‘zlarimni ovoz chiqarib o‘qiydi.",
-        "summary_bullet": "Words read aloud.",
+        "summary_bullet": "ClearStage reads the speaker’s words aloud.",
         "confidence": "high",
         "detected_language": "en",
-    }
+    },
+    ensure_ascii=False,
 )
 
 
 class ModelTests(unittest.TestCase):
+    def test_verbatim_cleanup_keeps_words_and_only_repairs_slide_terms(self):
+        self.assertEqual(
+            verbatim_text("Uh, we we showed Clear Stage to 17 people.", "We showed ClearStage to 17 people.", "ClearStage"),
+            "We showed ClearStage to 17 people.",
+        )
+        self.assertEqual(
+            verbatim_text("Эм, мы показали это 17 гостям.", "Мы представили это 20 гостям.", "20"),
+            "мы показали это 17 гостям.",
+        )
+        self.assertEqual(verbatim_text("Um, we we did it.", "Our team finished it.", ""), "we did it.")
+        self.assertEqual(verbatim_text("I had had enough.", "I had enough.", ""), "I had had enough.")
+        self.assertEqual(verbatim_text("Um, uh.", "Good morning.", ""), "")
+
     def test_fenced_json_and_strict_fields(self):
+        self.assertEqual(parse_model_phrase("<think>scratch</think>\n" + VALID_PHRASE).confidence, "high")
         self.assertEqual(parse_model_phrase("```json\n" + VALID_PHRASE + "\n```").confidence, "high")
         self.assertEqual(parse_model_phrase("```\n" + VALID_PHRASE + "\n```").confidence, "high")
         for invalid in (
             "Here is your JSON: " + VALID_PHRASE,
             VALID_PHRASE.replace('"high"', "true"),
-            VALID_PHRASE.replace('"Words read aloud."', "[]"),
+            VALID_PHRASE.replace('"ClearStage reads the speaker’s words aloud."', "[]"),
             "{}",
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
@@ -93,7 +108,7 @@ class ModelTests(unittest.TestCase):
         pipeline = Pipeline()
         tokenizer = Mock()
         pipeline.qwen = (object(), tokenizer)
-        options = PhraseOptions(recent_bullets=["One.", "Two.", "Three.", "Four.", "words read aloud"])
+        options = PhraseOptions(recent_bullets=["One.", "Two.", "Three.", "Four.", "ClearStage reads the speaker's words aloud"])
         generate = Mock(side_effect=["incomplete JSON", VALID_PHRASE])
         with patch.dict(sys.modules, {"mlx_lm": SimpleNamespace(generate=generate, load=Mock())}):
             self.assertEqual(pipeline.clarify("Some speech", "en", options).confidence, "low")
@@ -101,20 +116,26 @@ class ModelTests(unittest.TestCase):
         messages = tokenizer.apply_chat_template.call_args.args[0]
         self.assertEqual(json.loads(messages[1]["content"])["recent_bullets"], options.recent_bullets[-3:])
 
-    def test_english_output_reuses_the_single_english_sentence(self):
+    def test_same_language_rejects_rewrites_and_cross_language_requires_translation(self):
         pipeline = Pipeline()
         pipeline.qwen = (object(), Mock())
         payload = json.loads(VALID_PHRASE)
         payload["translated_text"] = None
-        generate = Mock(return_value=json.dumps(payload))
+        russian = {**payload, "clarified_text": "Мы используем три микрофона.", "translated_text": "We use three microphones."}
+        revised = {**payload, "clarified_text": "Our team is using 12 microphones.", "summary_bullet": "Microphone usage."}
+        generate = Mock(side_effect=list(map(json.dumps, (revised, russian, payload))))
+        tokenizer = pipeline.qwen[1]
         with patch.dict(sys.modules, {"mlx_lm": SimpleNamespace(generate=generate, load=Mock())}):
-            same_language = pipeline.clarify(payload["clarified_text"], "en", PhraseOptions())
-            translated_to_english = pipeline.clarify("Текст", "ru", PhraseOptions())
-            messages = pipeline.qwen[1].apply_chat_template.call_args.args[0]
+            same_language = pipeline.clarify("Um, we're using 12 microphones.", "en", PhraseOptions(tone="keynote"))
+            translated_to_english = pipeline.clarify("Мы используем три микрофона.", "ru", PhraseOptions())
             missing_translation = pipeline.clarify(payload["clarified_text"], "en", PhraseOptions(target_language="uz"))
-        self.assertEqual(same_language.translated_text, payload["clarified_text"])
-        self.assertEqual(translated_to_english.translated_text, payload["clarified_text"])
-        self.assertIn("Always set translated_text to null for English output.", messages[0]["content"])
+        self.assertEqual(same_language.translated_text, "we're using 12 microphones.")
+        self.assertIsNone(same_language.summary_bullet)
+        self.assertEqual(translated_to_english.translated_text, "We use three microphones.")
+        self.assertEqual(translated_to_english.clarified_text, russian["clarified_text"])
+        first_call = tokenizer.apply_chat_template.call_args_list[0]
+        self.assertFalse(first_call.kwargs["enable_thinking"])
+        self.assertNotIn("translation_tone", json.loads(first_call.args[0][1]["content"]))
         self.assertEqual(missing_translation.confidence, "low")
 
 
@@ -152,7 +173,7 @@ class APITests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 parsed = response.json()
                 self.assertEqual(parsed["confidence"], "high")
-                self.assertEqual(parsed["summary_bullet"], "Words read aloud.")
+                self.assertEqual(parsed["summary_bullet"], "ClearStage reads the speaker’s words aloud.")
                 self.assertIsNone(parsed["audio_base64"])
                 self.assertIsNone(parsed["audio_mime"])
                 self.assertEqual(transcribe.call_args.args[2], "ru")
@@ -196,6 +217,28 @@ class APITests(unittest.TestCase):
                 with self.client.websocket_connect("/ws/stage", headers=headers) as joined:
                     self.assertEqual(joined.receive_json(), snapshot)
             self.assertFalse(viewer.receive_json()["speaking"])
+
+    def test_visibility_sync_is_independent_of_clearing_the_session(self):
+        headers = {"Origin": ORIGIN}
+        with (
+            self.client.websocket_connect("/ws/stage?role=presenter", headers=headers) as presenter,
+            self.client.websocket_connect("/ws/stage?role=overlay", headers=headers) as overlay,
+        ):
+            presenter.receive_json()
+            overlay.receive_json()
+            presenter.send_json({"latest_sentence": "ClearStage is local.", "bullets": ["ClearStage runs locally."]})
+            self.assertEqual(overlay.receive_json()["latest_sentence"], "ClearStage is local.")
+            presenter.send_json({"hud_visible": False})
+            self.assertFalse(presenter.receive_json()["hud_visible"])
+            self.assertFalse(overlay.receive_json()["hud_visible"])
+            presenter.send_json({"latest_sentence": None, "bullets": [], "hud_visible": True})
+            cleared = overlay.receive_json()
+            self.assertIsNone(cleared["latest_sentence"])
+            self.assertEqual(cleared["bullets"], [])
+            self.assertFalse(cleared["hud_visible"])
+            overlay.send_json({"hud_visible": True})
+            self.assertTrue(overlay.receive_json()["hud_visible"])
+            self.assertTrue(presenter.receive_json()["hud_visible"])
 
 
 if __name__ == "__main__":

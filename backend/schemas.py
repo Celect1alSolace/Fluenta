@@ -72,6 +72,12 @@ class RepairStrip(BaseModel):
     clarified: Sentence
 
 
+class HudVisibility(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    hud_visible: bool
+
+
 class StageSnapshot(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -81,3 +87,4 @@ class StageSnapshot(BaseModel):
     repair: RepairStrip | None = None
     opacity: float = Field(default=0.85, ge=0.25, le=1)
     compact: bool = False
+    hud_visible: bool = True

@@ -49,6 +49,7 @@ export function Presenter() {
   const lastRepair = useRef<Repair | null>(null)
   const [history, setHistory] = useState<string[] | null>(null)
   const [copied, setCopied] = useState(false)
+  const sessionVersion = useRef(0)
   const bullets = history ?? stage.snapshot.bullets
   const showRepair = repairRequested || stage.snapshot.repair !== null
   const ready = !!health && health.status !== 'warming' &&
@@ -59,6 +60,7 @@ export function Presenter() {
   }
 
   function accept(result: Phrase, withVoice: boolean, demo: string | null): Playback | null {
+    const version = sessionVersion.current
     setTelemetry(result.latency_ms)
     setConfidence(result.confidence)
     setDemoTitle(demo)
@@ -91,7 +93,9 @@ export function Presenter() {
     return {
       base64: result.audio_base64,
       mime: result.audio_mime,
-      setSpeaking: speaking => stage.update(previous => ({ ...previous, speaking })),
+      setSpeaking: speaking => {
+        if (sessionVersion.current === version) stage.update(previous => ({ ...previous, speaking }))
+      },
     }
   }
 
@@ -100,8 +104,9 @@ export function Presenter() {
     sensitivity: settings.sensitivity,
     ready,
     process: async (audio, signal) => {
+      const version = sessionVersion.current
       const result = await processAudio(audio, settings, stage.snapshotRef.current.bullets, signal)
-      if (signal.aborted) return null
+      if (signal.aborted || sessionVersion.current !== version) return null
       return accept(result, settings.voiceAssist, null)
     },
     setMessage,
@@ -140,9 +145,22 @@ export function Presenter() {
 
   function demo(preset: DemoPreset) {
     void recorder.run(async signal => {
+      const version = sessionVersion.current
       const result = await playPreset(preset.id, signal)
-      return signal.aborted ? null : accept(result, preset.voice_assist, preset.title)
+      return signal.aborted || sessionVersion.current !== version ? null : accept(result, preset.voice_assist, preset.title)
     })
+  }
+
+  function clearSession() {
+    sessionVersion.current += 1
+    lastRepair.current = null
+    setHistory([])
+    setCopied(false)
+    setTelemetry(null)
+    setConfidence(null)
+    setDemoTitle(null)
+    setMessage(null)
+    stage.update(previous => ({ ...previous, latest_sentence: null, bullets: [], repair: null, speaking: false }))
   }
 
   function markdown() {
@@ -186,6 +204,10 @@ export function Presenter() {
           <div className="header-actions flex flex-wrap items-center gap-2">
             <span className={'status-chip' + (ready ? ' is-ready' : '')}><i />{backendLabel}</span>
             <button className="button secondary" type="button" onClick={() => setSetup(true)}>Setup</button>
+            <button className="button secondary" type="button" disabled={!stage.connected}
+              onClick={() => stage.setHudVisible(!stage.snapshotRef.current.hud_visible)}>
+              {stage.snapshot.hud_visible ? 'Hide HUD' : 'Show HUD'}
+            </button>
             <a className="button secondary" href="/stage" target="_blank" rel="noopener noreferrer">Open Stage</a>
           </div>
         </div>
@@ -276,6 +298,7 @@ export function Presenter() {
                 <div className="flex flex-wrap gap-2">
                   <button className="button secondary" type="button" disabled={!bullets.length} onClick={() => { void copySummary() }}>{copied ? 'Copied' : 'Copy'}</button>
                   <button className="button secondary" type="button" disabled={!bullets.length} onClick={exportSummary}>Export .md</button>
+                  <button className="button secondary" type="button" onClick={clearSession}>Clear Session</button>
                 </div>
               </header>
               {bullets.length ? (

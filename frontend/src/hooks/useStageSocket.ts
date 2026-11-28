@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { EMPTY_STAGE, type StageSnapshot } from '../api'
 
-type Role = 'presenter' | 'stage'
+type Role = 'presenter' | 'stage' | 'overlay'
 
 export function useStageSocket(role: Role) {
   const initial = useRef(EMPTY_STAGE)
@@ -19,6 +19,13 @@ export function useStageSocket(role: Role) {
     const socket = socketRef.current
     if (ready.current && socket?.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify(initial.current))
+    }
+  }, [role])
+
+  const setHudVisible = useCallback((visible: boolean) => {
+    const socket = socketRef.current
+    if (role !== 'stage' && ready.current && socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ hud_visible: visible }))
     }
   }, [role])
 
@@ -47,6 +54,8 @@ export function useStageSocket(role: Role) {
         retryDelay = 500
         setConnected(true)
         if (role === 'presenter' && ownsSnapshot.current) {
+          initial.current = { ...initial.current, hud_visible: state.hud_visible }
+          setSnapshot(initial.current)
           if (isFirst) socket.send(JSON.stringify(initial.current))
           return
         }
@@ -72,5 +81,5 @@ export function useStageSocket(role: Role) {
     }
   }, [role])
 
-  return { snapshot, snapshotRef: initial, connected, update }
+  return { snapshot, snapshotRef: initial, connected, update, setHudVisible }
 }

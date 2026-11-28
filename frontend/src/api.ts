@@ -7,7 +7,7 @@ export const VOICES = {
   local_auto: 'Local Auto',
 } as const
 export const TONES = { natural: 'Natural', keynote: 'Keynote', simple: 'Simple' } as const
-export const ENGINES = { omnivoice: 'OmniVoice Offline', edge: 'Edge-TTS Online' } as const
+export const ENGINES = { omnivoice: 'OmniVoice Offline', edge: 'Edge-TTS (Online — slower)' } as const
 export const PROFILES = { braces: 'Braces', fast_mumbled: 'Fast / Mumbled', heavy_accent: 'Heavy Accent', custom: 'Custom' } as const
 
 export type Language = keyof typeof LANGUAGES
@@ -63,6 +63,7 @@ export type StageSnapshot = {
   repair: Repair | null
   opacity: number
   compact: boolean
+  hud_visible: boolean
 }
 export const EMPTY_STAGE: StageSnapshot = {
   latest_sentence: null,
@@ -71,6 +72,7 @@ export const EMPTY_STAGE: StageSnapshot = {
   repair: null,
   opacity: 0.85,
   compact: false,
+  hud_visible: true,
 }
 
 export type Health = {

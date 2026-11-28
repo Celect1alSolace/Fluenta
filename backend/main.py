@@ -18,7 +18,7 @@ from starlette.responses import JSONResponse
 from .ai_service import AIUnavailable, AudioTooLong, Pipeline
 from .config import DEMO_CACHE, MAX_UPLOAD_BYTES, ORIGIN
 from .demo import PRESETS, play_demo
-from .schemas import PhraseOptions, PhraseResult, StageSnapshot
+from .schemas import HudVisibility, PhraseOptions, PhraseResult, StageSnapshot
 from .tts_service import EDGE_TTS_VERSION
 
 LOG = logging.getLogger(__name__)
@@ -40,8 +40,10 @@ class StageHub:
             return False
         return True
 
-    async def broadcast(self) -> None:
+    async def broadcast(self, include_presenter: bool = False) -> None:
         viewers = tuple(self.viewers)
+        if include_presenter and self.presenter is not None:
+            viewers += (self.presenter,)
         delivered = await asyncio.gather(*(self.send_snapshot(viewer) for viewer in viewers))
         self.viewers.difference_update(viewer for viewer, sent in zip(viewers, delivered, strict=True) if not sent)
 
@@ -61,8 +63,13 @@ class StageHub:
 
     async def publish(self, snapshot: StageSnapshot) -> None:
         async with self.lock:
-            self.snapshot = snapshot
+            self.snapshot = snapshot.model_copy(update={"hud_visible": self.snapshot.hud_visible})
             await self.broadcast()
+
+    async def set_visibility(self, visible: bool) -> None:
+        async with self.lock:
+            self.snapshot = self.snapshot.model_copy(update={"hud_visible": visible})
+            await self.broadcast(include_presenter=True)
 
     async def disconnect(self, socket: WebSocket) -> None:
         async with self.lock:
@@ -203,7 +210,7 @@ async def demo_play(preset_id: str):
 async def stage_socket(socket: WebSocket):
     role = socket.query_params.get("role", "stage")
     origin = socket.headers.get("origin")
-    if role not in ("presenter", "stage") or (origin is not None and origin != ORIGIN):
+    if role not in ("presenter", "stage", "overlay") or (origin is not None and origin != ORIGIN):
         await socket.close(code=1008)
         return
 
@@ -217,15 +224,23 @@ async def stage_socket(socket: WebSocket):
             if message["type"] == "websocket.disconnect":
                 break
             payload = message.get("text")
-            if not presenter or payload is None or len(payload) > 8192:
+            if role == "stage" or payload is None or len(payload) > 8192:
                 await socket.close(code=1008)
                 break
             try:
-                snapshot = StageSnapshot.model_validate_json(payload)
+                visibility = HudVisibility.model_validate_json(payload)
             except ValidationError:
-                await socket.close(code=1007)
-                break
-            await hub.publish(snapshot)
+                if not presenter:
+                    await socket.close(code=1007)
+                    break
+                try:
+                    snapshot = StageSnapshot.model_validate_json(payload)
+                except ValidationError:
+                    await socket.close(code=1007)
+                    break
+                await hub.publish(snapshot)
+            else:
+                await hub.set_visibility(visibility.hud_visible)
     except WebSocketDisconnect:
         pass
     finally:
