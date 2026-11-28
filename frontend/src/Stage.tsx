@@ -2,12 +2,7 @@ import { useEffect, useRef, type CSSProperties, type PointerEvent } from 'react'
 import type { Repair } from './api'
 import { useStageSocket } from './hooks/useStageSocket'
 
-const SIZES = { S: 'Small', M: 'Medium', L: 'Large' } as const
-type HudSize = keyof typeof SIZES
-
 type Overlay = {
-  cycleDisplay: () => void
-  setSize: (size: HudSize) => void
   resize: (phase: 'start' | 'move' | 'end') => void
   applyVisibility: (visible: boolean) => void
   hide: () => void
@@ -96,17 +91,8 @@ export function Stage() {
         <header className="stage-header">
           <span className="stage-mark" />ClearStage<Waveform active={snapshot.speaking} small />
           {overlay && (
-            <div className="stage-window-controls" role="group" aria-label="HUD window controls">
-              {(Object.keys(SIZES) as HudSize[]).map(size => (
-                <button type="button" key={size} title={SIZES[size]} aria-label={'Size ' + SIZES[size]}
-                  onClick={() => overlay.setSize(size)}>{size}</button>
-              ))}
-              <button className="stage-display-button" type="button" onClick={overlay.cycleDisplay}
-                aria-label="Switch Display" title="Switch Display (⌘⌥⇧H)">
-                <span aria-hidden="true" />
-              </button>
-              <button type="button" onClick={overlay.hide} aria-label="Hide HUD" title="Hide HUD (⌘⌥⇧X)">−</button>
-            </div>
+            <button className="stage-hide-button" type="button" onClick={overlay.hide}
+              aria-label="Hide HUD" title="Hide HUD (⌘⌥⇧X)">–</button>
           )}
         </header>
         <div className="stage-content" aria-live="polite">

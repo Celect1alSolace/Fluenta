@@ -4,9 +4,10 @@ const { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, screen, 
 const STAGE_URL = 'http://localhost:5173/stage'
 const DISPLAY_SHORTCUT = 'Command+Alt+Shift+H'
 const VISIBILITY_SHORTCUT = 'Command+Alt+Shift+X'
-const MIN_WIDTH = 280
-const MIN_HEIGHT = 160
-const SIZES = { S: [320, 240], M: [420, 520], L: [650, 640] }
+const MIN_WIDTH = 260
+const MIN_HEIGHT = 140
+const INITIAL_WIDTH = 420
+const INITIAL_HEIGHT = 520
 let hud
 let tray
 let resizeStart
@@ -27,12 +28,6 @@ function cycleDisplay() {
   const current = screen.getDisplayMatching(bounds)
   const index = displays.findIndex(display => display.id === current.id)
   placeOn(displays[(index + 1) % displays.length], bounds.width, bounds.height)
-}
-
-function setSize(preset) {
-  if (!Object.hasOwn(SIZES, preset)) return
-  resizeStart = undefined
-  placeOn(screen.getDisplayMatching(hud.getBounds()), ...SIZES[preset])
 }
 
 function resize(phase) {
@@ -68,7 +63,6 @@ function setVisible(value, notify = false) {
 function refreshTray() {
   tray?.setContextMenu(Menu.buildFromTemplate([
     { label: visible ? 'Hide HUD' : 'Show HUD', click: () => setVisible(!visible, true) },
-    ...Object.keys(SIZES).map(size => ({ label: 'Size ' + size, click: () => setSize(size) })),
     { label: 'Move Display', click: cycleDisplay },
     { type: 'separator' },
     { label: 'Quit', click: () => app.quit() },
@@ -94,7 +88,7 @@ app.whenReady().then(async () => {
   app.setActivationPolicy('accessory')
   hud = new BrowserWindow({
     type: 'panel', frame: false, hasShadow: true, resizable: true, roundedCorners: true,
-    width: SIZES.M[0], height: SIZES.M[1], minWidth: MIN_WIDTH, minHeight: MIN_HEIGHT,
+    width: INITIAL_WIDTH, height: INITIAL_HEIGHT, minWidth: MIN_WIDTH, minHeight: MIN_HEIGHT,
     focusable: false, acceptFirstMouse: true, fullscreenable: false, show: false,
     title: 'ClearStage Overlay', vibrancy: 'under-window', visualEffectState: 'active',
     webPreferences: {
@@ -102,7 +96,8 @@ app.whenReady().then(async () => {
     },
   })
   const active = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
-  placeOn(!active.internal ? active : screen.getAllDisplays().find(display => !display.internal) ?? active, ...SIZES.M)
+  placeOn(!active.internal ? active : screen.getAllDisplays().find(display => !display.internal) ?? active,
+    INITIAL_WIDTH, INITIAL_HEIGHT)
   hud.setAlwaysOnTop(true, 'screen-saver')
   hud.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   hud.webContents.on('will-navigate', event => event.preventDefault())
@@ -110,8 +105,6 @@ app.whenReady().then(async () => {
   hud.webContents.on('page-title-updated', event => event.preventDefault())
   ipcMain.on('clearstage:hud-control', (event, action, value) => {
     if (event.sender !== hud.webContents || event.senderFrame?.url !== STAGE_URL) return
-    if (action === 'display') cycleDisplay()
-    if (action === 'size') setSize(value)
     if (action === 'resize') resize(value)
     if (action === 'visibility' && typeof value === 'boolean') setVisible(value)
     if (action === 'hide') setVisible(false, true)
