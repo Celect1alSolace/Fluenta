@@ -1,0 +1,13 @@
+{
+  "clarified_text": "ClearStage turns short phrases into slide summaries.",
+  "translated_text": "ClearStage turns short phrases into slide summaries.",
+  "summary_bullet": "Short phrases become slide summaries.",
+  "confidence": "high",
+  "detected_language": "en",
+  "raw_transcript": "ClearStage, uh, turns short phrases into slide summaries.",
+  "latency_ms": {
+    "ai": 0,
+    "tts": 0,
+    "total": 0
+  }
+}

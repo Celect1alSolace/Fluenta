@@ -1,0 +1,184 @@
+"""Backend contracts exercised without a GPU or network."""
+
+import base64
+import json
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from .ai_service import Pipeline, Transcript, decode_pcm, parse_model_phrase
+from .config import DEMO_CACHE, MAX_UPLOAD_BYTES, ORIGIN, SAMPLE_RATE, WHISPER_FULL, WHISPER_QUANTIZED
+from .main import app
+from .schemas import PhraseOptions
+from .test_pipeline import browser_audio
+
+ENGLISH_SAMPLE = DEMO_CACHE / "act-2.mp3"
+VALID_PHRASE = json.dumps(
+    {
+        "clarified_text": "ClearStage reads my words aloud.",
+        "translated_text": "ClearStage so‘zlarimni ovoz chiqarib o‘qiydi.",
+        "summary_bullet": "Words read aloud.",
+        "confidence": "high",
+        "detected_language": "en",
+    }
+)
+
+
+class ModelTests(unittest.TestCase):
+    def test_fenced_json_and_strict_fields(self):
+        self.assertEqual(parse_model_phrase("```json\n" + VALID_PHRASE + "\n```").confidence, "high")
+        self.assertEqual(parse_model_phrase("```\n" + VALID_PHRASE + "\n```").confidence, "high")
+        for invalid in (
+            "Here is your JSON: " + VALID_PHRASE,
+            VALID_PHRASE.replace('"high"', "true"),
+            VALID_PHRASE.replace('"Words read aloud."', "[]"),
+            "{}",
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                parse_model_phrase(invalid)
+
+    def test_whisper_fallback_is_retained_and_full_can_be_forced(self):
+        transcribe = Mock(side_effect=[KeyError("weight key"), Mock(), Mock()])
+        pcm = np.zeros(SAMPLE_RATE, dtype=np.int16)
+        with (
+            patch.dict("os.environ", {"WHISPER_VARIANT": "auto"}),
+            patch("backend.ai_service.whisper_decode", transcribe),
+            self.assertLogs("backend.ai_service", level="WARNING"),
+        ):
+            pipeline = Pipeline()
+            pipeline.transcribe(pcm, "")
+            pipeline.transcribe(pcm, "")
+        self.assertEqual(pipeline.whisper_repo, WHISPER_FULL)
+        self.assertEqual(
+            [call.args[0] for call in transcribe.call_args_list],
+            [WHISPER_QUANTIZED, WHISPER_FULL, WHISPER_FULL],
+        )
+        transcribe.reset_mock(side_effect=True)
+        with (
+            patch.dict("os.environ", {"WHISPER_VARIANT": "full"}),
+            patch("backend.ai_service.whisper_decode", transcribe),
+        ):
+            Pipeline().transcribe(pcm, "")
+        self.assertEqual(transcribe.call_args.args[0], WHISPER_FULL)
+
+    def test_silence_and_a_clap_do_not_reach_whisper(self):
+        silence = np.zeros(SAMPLE_RATE, dtype=np.int16)
+        clap = silence.copy()
+        pulse = np.random.default_rng(0).integers(-30_000, 30_000, 800, dtype=np.int16)
+        clap[3000:3800] = (pulse * np.linspace(1, 0, len(pulse))).astype(np.int16)
+        pipeline = Pipeline()
+        with patch.object(pipeline, "transcribe") as transcribe:
+            for pcm in (silence, clap):
+                result = pipeline.process(browser_audio(pcm, "webm"), PhraseOptions(voice_assist=True))
+                self.assertEqual(result.confidence, "low")
+                self.assertIsNone(result.summary_bullet)
+                self.assertIsNone(result.audio_base64)
+        transcribe.assert_not_called()
+
+    def test_invalid_model_json_and_duplicate_bullets(self):
+        pipeline = Pipeline()
+        tokenizer = Mock()
+        pipeline.qwen = (object(), tokenizer)
+        options = PhraseOptions(recent_bullets=["One.", "Two.", "Three.", "Four.", "words read aloud"])
+        generate = Mock(side_effect=["incomplete JSON", VALID_PHRASE])
+        with patch.dict(sys.modules, {"mlx_lm": SimpleNamespace(generate=generate, load=Mock())}):
+            self.assertEqual(pipeline.clarify("Some speech", "en", options).confidence, "low")
+            self.assertIsNone(pipeline.clarify("Some speech", "en", options).summary_bullet)
+        messages = tokenizer.apply_chat_template.call_args.args[0]
+        self.assertEqual(json.loads(messages[1]["content"])["recent_bullets"], options.recent_bullets[-3:])
+
+    def test_same_language_null_translation_reuses_clarified_text(self):
+        pipeline = Pipeline()
+        pipeline.qwen = (object(), Mock())
+        payload = json.loads(VALID_PHRASE)
+        payload["translated_text"] = None
+        generate = Mock(return_value=json.dumps(payload))
+        with patch.dict(sys.modules, {"mlx_lm": SimpleNamespace(generate=generate, load=Mock())}):
+            same_language = pipeline.clarify(payload["clarified_text"], "en", PhraseOptions())
+            missing_translation = pipeline.clarify(payload["clarified_text"], "en", PhraseOptions(target_language="uz"))
+        self.assertEqual(same_language.translated_text, payload["clarified_text"])
+        self.assertEqual(missing_translation.confidence, "low")
+
+
+class APITests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(Pipeline, "warm_up")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = self.enterContext(TestClient(app))
+        self.client.portal.call(self.wait_for_warmup)
+
+    @staticmethod
+    async def wait_for_warmup():
+        await app.state.warmup
+
+    def test_browser_uploads_and_tts_failure(self):
+        audio = decode_pcm(ENGLISH_SAMPLE.read_bytes())
+        transcribed = Transcript("ClearStage reads my words aloud.", "en", 0.01, -0.15)
+        with (
+            patch.object(Pipeline, "transcribe", return_value=transcribed),
+            patch.object(Pipeline, "clarify", return_value=parse_model_phrase(VALID_PHRASE)),
+            patch.object(Pipeline, "synthesize", side_effect=RuntimeError("simulated TTS error")),
+            self.assertLogs("backend.ai_service", level="ERROR"),
+        ):
+            for container in ("webm", "mp4"):
+                response = self.client.post(
+                    "/api/process-audio",
+                    files={"audio": (f"phrase.{container}", browser_audio(audio, container), f"audio/{container}")},
+                    data={"voice_assist": "true", "target_language": "uz", "recent_bullets": '["First bullet"]'},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                parsed = response.json()
+                self.assertEqual(parsed["confidence"], "high")
+                self.assertEqual(parsed["summary_bullet"], "Words read aloud.")
+                self.assertIsNone(parsed["audio_base64"])
+                self.assertIsNone(parsed["audio_mime"])
+
+    def test_invalid_uploads(self):
+        path = "/api/process-audio"
+        for expected, contents, mime, data in (
+            (415, b"audio", "audio/mpeg", {}),
+            (413, b"\0" * MAX_UPLOAD_BYTES, "audio/webm", {}),
+            (422, b"audio", "audio/webm", {"recent_bullets": '["1","2","3","4","5","6"]'}),
+            (422, b"audio", "audio/webm", {"speaker_profile": "invalid JSON"}),
+        ):
+            with self.subTest(expected=expected, data=data):
+                response = self.client.post(path, files={"audio": ("phrase", contents, mime)}, data=data)
+                self.assertEqual(response.status_code, expected, response.text)
+
+    def test_offline_cache_with_models_unloaded(self):
+        status = self.client.get("/api/health").json()
+        self.assertEqual(status["active_provider"], "local")
+        self.assertEqual(status["models_loaded"]["whisper"]["status"], "pending")
+        presets = self.client.get("/api/demo-presets").json()
+        self.assertEqual([preset["id"] for preset in presets], ["act-1", "act-2", "act-3"])
+        for index, preset in enumerate(presets):
+            response = self.client.post(f"/api/demo-presets/play/{preset['id']}")
+            self.assertEqual(response.status_code, 200, response.text)
+            audio = response.json()["audio_base64"]
+            if index == 0:
+                self.assertIsNone(audio)
+            else:
+                self.assertTrue(np.any(decode_pcm(base64.b64decode(audio, validate=True))))
+
+    def test_stage_snapshot_replay_and_playback_reset(self):
+        headers = {"Origin": ORIGIN}
+        with self.client.websocket_connect("/ws/stage", headers=headers) as viewer:
+            self.assertIsNone(viewer.receive_json()["latest_sentence"])
+            with self.client.websocket_connect("/ws/stage?role=presenter", headers=headers) as presenter:
+                presenter.receive_json()
+                presenter.send_json({"latest_sentence": "ClearStage is local.", "speaking": True})
+                snapshot = viewer.receive_json()
+                self.assertEqual(snapshot["latest_sentence"], "ClearStage is local.")
+                with self.client.websocket_connect("/ws/stage", headers=headers) as joined:
+                    self.assertEqual(joined.receive_json(), snapshot)
+            self.assertFalse(viewer.receive_json()["speaking"])
+
+
+if __name__ == "__main__":
+    unittest.main()

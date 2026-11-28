@@ -1,0 +1,13 @@
+{
+  "clarified_text": "ClearStage reads my words aloud in a studio voice.",
+  "translated_text": "ClearStage reads my words aloud in a studio voice.",
+  "summary_bullet": "Studio speech reads the clarified phrase aloud.",
+  "confidence": "high",
+  "detected_language": "en",
+  "raw_transcript": "ClearStage reads my, um, words out loud in a studio voice.",
+  "latency_ms": {
+    "ai": 0,
+    "tts": 0,
+    "total": 0
+  }
+}

@@ -1,0 +1,12 @@
+av>=14,<19
+edge-tts>=7.3.1,<8
+fastapi>=0.115,<1
+huggingface-hub>=0.34,<2
+lameenc>=1.8.4,<2
+mlx-lm>=0.26.2,<1
+mlx-whisper==0.4.3
+numpy>=1.26,<3
+omnivoice[mlx] @ git+https://github.com/ailuntx/OmniVoice-MLX.git@21de4138cc8fc0ef88fad2d8e755973ee1982b97
+python-multipart>=0.0.22,<1
+uvicorn[standard]>=0.34,<1
+webrtcvad-wheels>=2.0.14,<3
