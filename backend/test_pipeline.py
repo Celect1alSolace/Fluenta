@@ -16,9 +16,9 @@ from pathlib import Path
 import av
 import numpy as np
 
-from .ai_service import Pipeline, decode_pcm
+from .ai_service import FastPipeline, Pipeline, decode_pcm
 from .config import DEMO_CACHE, SAMPLE_RATE
-from .schemas import Language, PhraseOptions
+from .schemas import FastPhraseOptions, PhraseOptions
 
 
 def browser_audio(pcm: np.ndarray, container_format: str) -> bytes:
@@ -37,19 +37,20 @@ def browser_audio(pcm: np.ndarray, container_format: str) -> bytes:
     return output.getvalue()
 
 
-def benchmark(target: Language, args: argparse.Namespace) -> int:
+def benchmark(target: str, args: argparse.Namespace) -> int:
     pcm = decode_pcm(args.sample.read_bytes())
     clip = browser_audio(pcm, "webm")
-    print(f"\nEN → {target.upper()} with {len(pcm) / SAMPLE_RATE:.2f}s of WebM/Opus speech", flush=True)
+    mode = "Mode 1 EN" if target == "fast" else f"Mode 2 EN → {target.upper()}"
+    print(f"\n{mode} with {len(pcm) / SAMPLE_RATE:.2f}s of WebM/Opus speech", flush=True)
     pipeline = Pipeline()
-    options = PhraseOptions(
-        voice_assist=True,
-        target_language=target,
-        slide_context=args.slide_context,
-    )
+    fast = FastPipeline(pipeline) if target == "fast" else None
+    if fast:
+        fast_options = FastPhraseOptions(voice_assist=True, slide_context=args.slide_context)
+    else:
+        options = PhraseOptions(voice_assist=True, target_language=target, slide_context=args.slide_context)
     measurements = []
     for _ in range(args.warm_runs + 1):
-        result = pipeline.process(clip, options)
+        result = fast.process(clip, fast_options) if fast else pipeline.process(clip, options)
         playable = False
         if result.audio_base64 and result.audio_mime == "audio/mpeg":
             decoded = decode_pcm(base64.b64decode(result.audio_base64, validate=True))
@@ -58,14 +59,17 @@ def benchmark(target: Language, args: argparse.Namespace) -> int:
 
     cold, cold_playable = measurements[0]
     warm = measurements[1:]
-    print(f"Whisper {pipeline.whisper_repo}, TTS OmniVoice")
+    engine = fast.tts.status["engine"] if fast else "OmniVoice"
+    print(f"Whisper {pipeline.whisper_repo}, TTS {engine}")
+    if fast and fast.tts.voices:
+        print(f"Verified Kokoro voices: {fast.tts.voices}")
     print(f"Confidence {cold.confidence}, source language {cold.detected_language}")
     print(f"Transcript: {cold.raw_transcript}")
     print(f"Output: {cold.translated_text}")
     print(f"Cold MP3 playable: {cold_playable}")
     print(f"Warm MP3s playable: {sum(playable for _, playable in warm)}/{len(warm)}")
     print("Metric     Cold ms   Warm median ms    Warm range ms")
-    for key in ("ai", "tts", "total"):
+    for key in ("asr" if fast else "ai", "tts", "total"):
         cold_ms = getattr(cold.latency_ms, key)
         runs = [getattr(result.latency_ms, key) for result, _ in warm]
         print(f"{key.upper():<8} {cold_ms:>9} {statistics.median(runs):>16} {min(runs):>8}–{max(runs)}")
@@ -86,7 +90,7 @@ def main() -> int:
     parser.add_argument("--uzbek-sample", type=Path, help="Also check automatic detection of a separate Uzbek input sample")
     parser.add_argument("--slide-context", default="ClearStage, studio voice, slide summary")
     parser.add_argument("--warm-runs", type=int, default=5)
-    parser.add_argument("--target", choices=("en", "uz"), help="Run just one target in this process")
+    parser.add_argument("--target", choices=("fast", "en", "uz"), help="Run just one target in this process")
     args = parser.parse_args()
     if args.warm_runs < 1:
         parser.error("--warm-runs must be at least 1")
@@ -98,7 +102,7 @@ def main() -> int:
         return benchmark(args.target, args)
 
     statuses = []
-    for target in ("en", "uz"):
+    for target in ("fast", "en", "uz"):
         command = [
             sys.executable, "-m", "backend.test_pipeline", "--target", target,
             "--sample", str(args.sample),

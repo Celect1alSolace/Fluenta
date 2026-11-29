@@ -6,22 +6,26 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from uuid import UUID, uuid4
 
 import anyio
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.responses import JSONResponse
 
-from .ai_service import AIUnavailable, AudioTooLong, Pipeline
+from .ai_service import AIUnavailable, AudioTooLong, FastPipeline, Pipeline, normalized_bullet
 from .config import DEMO_CACHE, MAX_UPLOAD_BYTES, ORIGIN
 from .demo import PRESETS, play_demo
-from .schemas import HudVisibility, PhraseOptions, PhraseResult, StageSnapshot
+from .schemas import FastPhraseOptions, FastPhraseResult, FastStageUpdate, HudVisibility, PhraseOptions, PhraseResult, StageSnapshot
 from .tts_service import EDGE_TTS_VERSION
 
 LOG = logging.getLogger(__name__)
+REQUEST_ID_HEADER = "X-ClearStage-Request-Id"
+
+
 class UploadTooLarge(MultiPartException):
     pass
 
@@ -31,20 +35,21 @@ class StageHub:
         self.snapshot = StageSnapshot()
         self.viewers: set[WebSocket] = set()
         self.presenter: WebSocket | None = None
+        self.summary_revision = 0
         self.lock = asyncio.Lock()
 
-    async def send_snapshot(self, socket: WebSocket) -> bool:
+    async def send_snapshot(self, socket: WebSocket, payload: str | None = None) -> bool:
         try:
-            await asyncio.wait_for(socket.send_text(self.snapshot.model_dump_json()), timeout=1)
+            await asyncio.wait_for(socket.send_text(payload or self.snapshot.model_dump_json()), timeout=1)
         except (RuntimeError, OSError, WebSocketDisconnect, TimeoutError):
             return False
         return True
 
-    async def broadcast(self, include_presenter: bool = False) -> None:
+    async def broadcast(self, include_presenter: bool = False, payload: str | None = None) -> None:
         viewers = tuple(self.viewers)
         if include_presenter and self.presenter is not None:
             viewers += (self.presenter,)
-        delivered = await asyncio.gather(*(self.send_snapshot(viewer) for viewer in viewers))
+        delivered = await asyncio.gather(*(self.send_snapshot(viewer, payload) for viewer in viewers))
         self.viewers.difference_update(viewer for viewer, sent in zip(viewers, delivered, strict=True) if not sent)
 
     async def connect(self, socket: WebSocket, presenter: bool) -> bool:
@@ -71,11 +76,41 @@ class StageHub:
             self.snapshot = self.snapshot.model_copy(update={"hud_visible": visible})
             await self.broadcast(include_presenter=True)
 
+    async def publish_fast(self, update: FastStageUpdate) -> None:
+        async with self.lock:
+            bullets = self.snapshot.bullets
+            if update.clear_bullets:
+                self.summary_revision += 1
+                bullets = []
+            if update.demo_bullet:
+                bullets = [*bullets, update.demo_bullet][-5:]
+            # Foreground snapshots cannot roll back a summary finished by the worker.
+            self.snapshot = update.fast_stage.model_copy(update={"bullets": bullets, "hud_visible": self.snapshot.hud_visible})
+            await self.broadcast()
+
+    async def finish_summary(self, revision: int, request_id: str, bullet: str | None) -> None:
+        async with self.lock:
+            if revision != self.summary_revision:
+                return
+            normalized = {normalized_bullet(item) for item in self.snapshot.bullets}
+            if bullet and normalized_bullet(bullet) in normalized:
+                bullet = None
+            if bullet:
+                self.snapshot = self.snapshot.model_copy(update={"bullets": [*self.snapshot.bullets, bullet][-5:]})
+            payload = json.dumps({
+                "type": "fast_summary", "request_id": request_id, "bullet": bullet, "bullets": self.snapshot.bullets,
+            })
+            if bullet:
+                await self.broadcast(include_presenter=True, payload=payload)
+            elif self.presenter is not None:
+                await self.send_snapshot(self.presenter, payload)
+
     async def disconnect(self, socket: WebSocket) -> None:
         async with self.lock:
             self.viewers.discard(socket)
             if self.presenter is socket:
                 self.presenter = None
+                self.summary_revision += 1
                 if self.snapshot.speaking:
                     self.snapshot = self.snapshot.model_copy(update={"speaking": False})
                     await self.broadcast()
@@ -86,12 +121,14 @@ async def lifespan(app: FastAPI):
     pipeline = Pipeline()
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clearstage-mlx")
     app.state.pipeline = pipeline
+    app.state.fast = FastPipeline(pipeline)
     app.state.worker = worker
     app.state.busy = asyncio.Lock()
     app.state.stage = StageHub()
     sample_path = DEMO_CACHE / "act-2.mp3"
     warm_sample = sample_path.read_bytes() if sample_path.is_file() else None
     app.state.warmup = asyncio.get_running_loop().run_in_executor(worker, pipeline.warm_up, warm_sample)
+    app.state.fast_warmup = None
     try:
         yield
     finally:
@@ -99,7 +136,10 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="ClearStage", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=[ORIGIN], allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+app.add_middleware(
+    CORSMiddleware, allow_origins=[ORIGIN], allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", REQUEST_ID_HEADER], expose_headers=[REQUEST_ID_HEADER],
+)
 
 
 @app.middleware("http")
@@ -118,6 +158,7 @@ async def health(request: Request):
         status = "warming"
     else:
         status = "ok" if all(model["status"] == "ready" for model in models.values()) else "degraded"
+    models["kokoro"] = state.fast.tts.status
     return {
         "status": status,
         "active_provider": "local",
@@ -135,7 +176,7 @@ def phrase_options(fields: dict) -> PhraseOptions:
     return PhraseOptions.model_validate(fields)
 
 
-async def read_phrase(request: Request) -> tuple[bytes, PhraseOptions]:
+async def read_audio_form(request: Request) -> tuple[bytes, dict]:
     if request.headers.get("content-type", "").partition(";")[0].lower() != "multipart/form-data":
         raise HTTPException(status_code=415, detail="Expected multipart/form-data")
 
@@ -164,12 +205,17 @@ async def read_phrase(request: Request) -> tuple[bytes, PhraseOptions]:
         mime = (audio.content_type or "").partition(";")[0].lower()
         if mime not in ("audio/webm", "audio/mp4"):
             raise HTTPException(status_code=415, detail="Expected audio/webm or audio/mp4")
-        try:
-            return await audio.read(), phrase_options(fields)
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(status_code=422, detail="Invalid phrase options") from exc
+        return await audio.read(), fields
     finally:
         await form.close()
+
+
+async def read_phrase(request: Request) -> tuple[bytes, PhraseOptions]:
+    audio, fields = await read_audio_form(request)
+    try:
+        return audio, phrase_options(fields)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid phrase options") from exc
 
 
 @app.post("/api/process-audio", response_model=PhraseResult)
@@ -187,6 +233,55 @@ async def process_audio(request: Request):
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except AIUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+async def summarize_in_background(state, revision: int, request_id: str, text: str, recent: list[str]) -> None:
+    if revision != state.stage.summary_revision:
+        return
+    try:
+        bullet = await asyncio.get_running_loop().run_in_executor(state.worker, state.fast.summarize, text, recent)
+    except Exception:
+        LOG.exception("Mode 1 background summary failed")
+        bullet = None
+    await state.stage.finish_summary(revision, request_id, bullet)
+
+
+@app.post("/api/fast-warmup", status_code=202)
+async def fast_warmup(request: Request):
+    state = request.app.state
+    if state.fast_warmup is None:
+        state.fast_warmup = asyncio.get_running_loop().run_in_executor(state.worker, state.fast.warm_up)
+    return {"accepted": True}
+
+
+@app.post("/api/fast-revoice", response_model=FastPhraseResult)
+async def fast_revoice(request: Request, response: Response, background: BackgroundTasks):
+    state = request.app.state
+    if not state.warmup.done() or (state.fast_warmup is not None and not state.fast_warmup.done()):
+        raise HTTPException(status_code=503, detail="Fast voice models are warming up")
+    if state.busy.locked():
+        raise HTTPException(status_code=409, detail="A phrase is already being processed")
+    async with state.busy:
+        revision = state.stage.summary_revision
+        upload, fields = await read_audio_form(request)
+        try:
+            supplied_id = request.headers.get(REQUEST_ID_HEADER)
+            request_id = str(UUID(supplied_id)) if supplied_id else str(uuid4())
+            if "recent_bullets" in fields:
+                fields["recent_bullets"] = json.loads(fields["recent_bullets"])
+            options = FastPhraseOptions.model_validate(fields)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid fast phrase options") from exc
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(state.worker, state.fast.process, upload, options)
+        except AudioTooLong as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except AIUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if result.clarified_text:
+        response.headers[REQUEST_ID_HEADER] = request_id
+        background.add_task(summarize_in_background, state, revision, request_id, result.clarified_text, options.recent_bullets)
+    return result
 
 
 @app.get("/api/demo-presets")
@@ -236,9 +331,14 @@ async def stage_socket(socket: WebSocket):
                 try:
                     snapshot = StageSnapshot.model_validate_json(payload)
                 except ValidationError:
-                    await socket.close(code=1007)
-                    break
-                await hub.publish(snapshot)
+                    try:
+                        fast_update = FastStageUpdate.model_validate_json(payload)
+                    except ValidationError:
+                        await socket.close(code=1007)
+                        break
+                    await hub.publish_fast(fast_update)
+                else:
+                    await hub.publish(snapshot)
             else:
                 await hub.set_visibility(visibility.hud_visible)
     except WebSocketDisconnect:

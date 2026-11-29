@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 Language = Literal["en", "ru", "uz"]
 SourceLanguage = Literal["en", "ru", "uz", "auto"]
 VoicePreset = Literal["keynote_male", "warm_female", "british_studio", "local_auto"]
+FastVoicePreset = Literal["keynote_male", "warm_female", "british_studio", "clear_narrator"]
 Tone = Literal["natural", "keynote", "simple"]
 Engine = Literal["omnivoice", "edge"]
 Confidence = Literal["high", "medium", "low"]
@@ -65,6 +66,30 @@ class PhraseResult(ModelPhrase):
     latency_ms: Timings
 
 
+class FastPhraseOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    voice_assist: bool = False
+    voice_preset: FastVoicePreset = "keynote_male"
+    slide_context: str = Field(default="", max_length=600)
+    recent_bullets: list[Bullet] = Field(default_factory=list, max_length=5)
+
+
+class FastTimings(BaseModel):
+    asr: int = Field(ge=0)
+    tts: int = Field(ge=0)
+    total: int = Field(ge=0)
+
+
+class FastPhraseResult(ModelPhrase):
+    raw_transcript: str
+    detected_language: Literal["en"] = "en"
+    summary_bullet: None = None
+    audio_base64: str | None
+    audio_mime: Literal["audio/mpeg"] | None
+    latency_ms: FastTimings
+
+
 class RepairStrip(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -88,3 +113,11 @@ class StageSnapshot(BaseModel):
     opacity: float = Field(default=0.85, ge=0.25, le=1)
     compact: bool = False
     hud_visible: bool = True
+
+
+class FastStageUpdate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    fast_stage: StageSnapshot
+    demo_bullet: Bullet | None = None
+    clear_bullets: bool = False

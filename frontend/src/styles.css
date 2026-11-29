@@ -297,3 +297,18 @@ body:has(.overlay-page) { min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+.mode-picker { display: grid; align-items: center; padding: 3rem 0; }
+.mode-picker-inner { width: min(100% - 2rem, 880px); margin-inline: auto; }
+.mode-picker .brand { color: var(--accent); }
+.mode-picker h1 { margin: 0.35rem 0 1.5rem; font-size: clamp(2.3rem, 5vw, 4.2rem); font-weight: 750; letter-spacing: -0.06em; }
+.mode-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.mode-card { display: grid; align-content: start; gap: 0.7rem; padding: 1.5rem; text-align: left; border: 1px solid var(--line); border-radius: 1rem; color: var(--muted); background: var(--panel); }
+.mode-card:hover { background: #29392e; border-color: var(--accent); }
+.mode-card strong { color: var(--ink); font-size: clamp(1.3rem, 3vw, 1.8rem); line-height: 1.15; }
+.mode-card .mode-label { color: var(--accent); font-size: 0.875rem; font-weight: 700; }
+.mode-primary { border-color: #718b54; background: #202e23; }
+.summary-status { font-size: 0.875rem; }
+@media (max-width: 620px) {
+  .mode-options { grid-template-columns: 1fr; }
+}

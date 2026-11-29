@@ -6,6 +6,13 @@ export const VOICES = {
   british_studio: 'British Studio',
   local_auto: 'Local Auto',
 } as const
+export const FAST_VOICES = {
+  keynote_male: VOICES.keynote_male,
+  warm_female: VOICES.warm_female,
+  british_studio: VOICES.british_studio,
+  clear_narrator: 'Clear Narrator',
+} as const
+export type FastVoice = keyof typeof FAST_VOICES
 export const TONES = { natural: 'Natural', keynote: 'Keynote', simple: 'Simple' } as const
 export const ENGINES = { omnivoice: 'OmniVoice Offline', edge: 'Edge-TTS (Online — slower)' } as const
 export const PROFILES = { braces: 'Braces', fast_mumbled: 'Fast / Mumbled', heavy_accent: 'Heavy Accent', custom: 'Custom' } as const
@@ -14,6 +21,7 @@ export type Language = keyof typeof LANGUAGES
 export type CaptureMode = 'hold' | 'toggle' | 'vad'
 export type Confidence = 'high' | 'medium' | 'low'
 export type Timings = { ai: number; tts: number; total: number }
+export type FastTimings = { asr: number; tts: number; total: number }
 
 export type Settings = {
   language: Language
@@ -54,6 +62,8 @@ export type Phrase = {
   audio_mime: 'audio/mpeg' | null
   latency_ms: Timings
 }
+export type FastPhrase = Omit<Phrase, 'latency_ms'> & { latency_ms: FastTimings }
+export type FastSummary = { type: 'fast_summary'; request_id: string; bullet: string | null; bullets: string[] }
 
 export type Repair = { raw: string; clarified: string }
 export type StageSnapshot = {
@@ -83,6 +93,7 @@ export type Health = {
     status: 'pending' | 'loading' | 'ready' | 'error'
     checkpoint: string | null
   }>
+    & { kokoro?: { status: 'pending' | 'loading' | 'ready' | 'fallback' | 'error'; engine: string | null } }
 }
 export type DemoPreset = { id: string; title: string; target_language: Language; voice_assist: boolean }
 
@@ -101,6 +112,8 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export const getHealth = (signal: AbortSignal) => request<Health>('/api/health', { signal, cache: 'no-store' })
+export const warmFastVoice = (signal: AbortSignal) =>
+  request<{ accepted: boolean }>('/api/fast-warmup', { method: 'POST', signal })
 export const getPresets = (signal: AbortSignal) => request<DemoPreset[]>('/api/demo-presets', { signal })
 export const playPreset = (id: string, signal: AbortSignal) =>
   request<Phrase>('/api/demo-presets/play/' + encodeURIComponent(id), { method: 'POST', signal })
@@ -118,4 +131,16 @@ export function processAudio(audio: Blob, settings: Settings, bullets: string[],
   form.set('speaker_profile', JSON.stringify({ preset: settings.profile, notes: settings.notes }))
   form.set('recent_bullets', JSON.stringify(bullets.slice(-5)))
   return request<Phrase>('/api/process-audio', { method: 'POST', body: form, signal })
+}
+
+export function fastRevoice(audio: Blob, settings: Settings, voice: FastVoice, bullets: string[], id: string, signal: AbortSignal) {
+  const form = new FormData()
+  form.set('audio', audio, audio.type.startsWith('audio/mp4') ? 'phrase.mp4' : 'phrase.webm')
+  form.set('voice_assist', String(settings.voiceAssist))
+  form.set('voice_preset', voice)
+  form.set('slide_context', settings.keywords)
+  form.set('recent_bullets', JSON.stringify(bullets.slice(-5)))
+  return request<FastPhrase>('/api/fast-revoice', {
+    method: 'POST', headers: { 'X-ClearStage-Request-Id': id }, body: form, signal,
+  })
 }

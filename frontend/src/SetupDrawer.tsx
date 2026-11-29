@@ -11,6 +11,7 @@ type Props = {
   repairVisible: boolean
   toggleRepair: () => void
   edgeVersion?: string
+  fast?: boolean
 }
 
 export function SelectField<K extends string>({
@@ -34,7 +35,7 @@ const CAPTURE_MODES: Record<Settings['capture'], string> = {
   vad: 'Auto-Pause',
 }
 
-export function SetupDrawer({ open, onClose, settings, change, stage, changeStage, repairVisible, toggleRepair, edgeVersion }: Props) {
+export function SetupDrawer({ open, onClose, settings, change, stage, changeStage, repairVisible, toggleRepair, edgeVersion, fast }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     if (open && !dialog.current?.open) dialog.current?.showModal()
@@ -60,7 +61,7 @@ export function SetupDrawer({ open, onClose, settings, change, stage, changeStag
             </label>
           )}
         </section>
-        <section className="drawer-section">
+        {!fast && <section className="drawer-section">
           <h3>Voice and language</h3>
           <SelectField label="Spoken language" value={settings.sourceLanguage} choices={INPUT_LANGUAGES}
             change={value => change('sourceLanguage', value)} />
@@ -68,11 +69,11 @@ export function SetupDrawer({ open, onClose, settings, change, stage, changeStag
           <SelectField label="Tone" value={settings.tone} choices={TONES} change={value => change('tone', value)} />
           <SelectField label="TTS engine" value={settings.engine} choices={ENGINES} change={value => change('engine', value)} />
           {settings.engine === 'edge' && <p className="field-note">Edge-TTS {edgeVersion} sends the accepted sentence to Microsoft for speech synthesis.</p>}
-        </section>
+        </section>}
         <section className="drawer-section">
           <h3>Speech context</h3>
-          <SelectField label="Speaker profile" value={settings.profile} choices={PROFILES} change={value => change('profile', value)} />
-          {settings.profile === 'custom' && (
+          {!fast && <SelectField label="Speaker profile" value={settings.profile} choices={PROFILES} change={value => change('profile', value)} />}
+          {!fast && settings.profile === 'custom' && (
             <label className="field"><span>Profile notes</span>
               <textarea value={settings.notes} maxLength={400} rows={3}
                 onChange={event => change('notes', event.target.value)} placeholder="Pronunciation and speaking style" />

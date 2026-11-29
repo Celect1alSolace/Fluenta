@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  DEFAULT_SETTINGS, ENGINES, LANGUAGES, VOICES, getPresets, playPreset, processAudio,
-  type Confidence, type DemoPreset, type Language, type Phrase, type Repair, type Settings, type Timings,
+  DEFAULT_SETTINGS, ENGINES, FAST_VOICES, LANGUAGES, VOICES, fastRevoice, getPresets, playPreset, processAudio, warmFastVoice,
+  type Confidence, type DemoPreset, type FastPhrase, type FastSummary, type FastTimings, type FastVoice,
+  type Language, type Phrase, type Repair, type Settings, type Timings,
 } from './api'
 import { SelectField, SetupDrawer } from './SetupDrawer'
 import { RepairStrip, Waveform } from './Stage'
@@ -20,46 +21,84 @@ function MicGlyph() {
   return <span className="mic-glyph" aria-hidden="true"><i /></span>
 }
 
-function TimingsPanel({ timings }: { timings: Timings | null }) {
+function TimingsPanel({ timings, fast }: { timings: Timings | FastTimings | null; fast: boolean }) {
+  const speech = timings && ('asr' in timings ? timings.asr : fast ? null : timings.ai)
+  const metrics = [[fast ? 'ASR' : 'AI', speech], ['TTS', timings?.tts], ['Total', timings?.total]] as const
   return (
     <dl className="timings" aria-label="Last phrase timings">
-      {(['ai', 'tts', 'total'] as const).map(metric => (
+      {metrics.map(([metric, value]) => (
         <div key={metric}>
-          <dt>{metric === 'total' ? 'Total' : metric.toUpperCase()}</dt>
-          <dd>{timings ? timings[metric].toLocaleString() : '—'} <small>ms</small></dd>
+          <dt>{metric}</dt>
+          <dd>{value?.toLocaleString() ?? '—'} <small>ms</small></dd>
         </div>
       ))}
     </dl>
   )
 }
 
-export function Presenter() {
-  const stage = useStageSocket('presenter')
+export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () => void }) {
+  const pendingSummaries = useRef(new Map<string, boolean>())
+  const [summarizing, setSummarizing] = useState(false)
+  const [history, setHistory] = useState<string[] | null>(null)
+  const [copied, setCopied] = useState(false)
+
+  function finishSummary(id: string) {
+    if (pendingSummaries.current.delete(id)) setSummarizing([...pendingSummaries.current.values()].some(Boolean))
+  }
+
+  function receiveSummary(summary: FastSummary, previousBullets: string[]) {
+    if (!pendingSummaries.current.has(summary.request_id)) return false
+    finishSummary(summary.request_id)
+    if (summary.bullet) {
+      const bullet = summary.bullet
+      setHistory(previous => [...(previous ?? previousBullets), bullet])
+      setCopied(false)
+    }
+    return true
+  }
+
+  const stage = useStageSocket('presenter', fast, receiveSummary)
   const health = useHealth()
   const [settings, setSettings] = useState(DEFAULT_SETTINGS)
+  const [fastVoice, setFastVoice] = useState<FastVoice>('keynote_male')
   const [setup, setSetup] = useState(false)
   const [demoVisible, setDemoVisible] = useState(false)
   const [presets, setPresets] = useState<DemoPreset[]>([])
   const [demoError, setDemoError] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
-  const [telemetry, setTelemetry] = useState<Timings | null>(null)
+  const [telemetry, setTelemetry] = useState<Timings | FastTimings | null>(null)
   const [confidence, setConfidence] = useState<Confidence | null>(null)
   const [demoTitle, setDemoTitle] = useState<string | null>(null)
   const [repairRequested, setRepairRequested] = useState(false)
   const lastRepair = useRef<Repair | null>(null)
-  const [history, setHistory] = useState<string[] | null>(null)
-  const [copied, setCopied] = useState(false)
   const sessionVersion = useRef(0)
   const bullets = history ?? stage.snapshot.bullets
   const showRepair = repairRequested || stage.snapshot.repair !== null
-  const ready = !!health && health.status !== 'warming' &&
-    health.models_loaded.whisper.status === 'ready' && health.models_loaded.qwen.status === 'ready'
+  const kokoro = health?.models_loaded.kokoro
+  const ready = !!health && health.status !== 'warming' && health.models_loaded.whisper.status === 'ready' &&
+    (fast ? stage.connected && !!kokoro && ['ready', 'fallback', 'error'].includes(kokoro.status)
+      : health.models_loaded.qwen.status === 'ready')
+
+  useEffect(() => {
+    if (!fast || health?.models_loaded.kokoro?.status !== 'pending') return
+    const controller = new AbortController()
+    // The health poll will retry if the local server is temporarily unavailable.
+    void warmFastVoice(controller.signal).catch(() => {})
+    return () => controller.abort()
+  }, [fast, health])
+
+  useEffect(() => {
+    if (fast && !stage.connected) {
+      pendingSummaries.current.clear()
+      setSummarizing(false)
+    }
+  }, [fast, stage.connected])
 
   function change<K extends keyof Settings>(key: K, value: Settings[K]) {
     setSettings(previous => ({ ...previous, [key]: value }))
   }
 
-  function accept(result: Phrase, withVoice: boolean, demo: string | null): Playback | null {
+  function accept(result: Phrase | FastPhrase, withVoice: boolean, demo: string | null): Playback | null {
     const version = sessionVersion.current
     setTelemetry(result.latency_ms)
     setConfidence(result.confidence)
@@ -84,7 +123,7 @@ export function Presenter() {
       bullets: result.summary_bullet ? [...previous.bullets, result.summary_bullet].slice(-5) : previous.bullets,
       speaking: false,
       repair: showRepair ? lastRepair.current : null,
-    }))
+    }), { demoBullet: demo ? result.summary_bullet ?? undefined : undefined })
     if (!withVoice) return null
     if (!result.audio_base64 || !result.audio_mime) {
       setMessage('Voice is unavailable for this phrase. The text is on Stage.')
@@ -105,6 +144,26 @@ export function Presenter() {
     ready,
     process: async (audio, signal) => {
       const version = sessionVersion.current
+      if (fast) {
+        const id = crypto.randomUUID()
+        pendingSummaries.current.set(id, false)
+        try {
+          const result = await fastRevoice(audio, settings, fastVoice, stage.snapshotRef.current.bullets, id, signal)
+          if (signal.aborted || sessionVersion.current !== version) {
+            finishSummary(id)
+            return null
+          }
+          if (result.confidence === 'low') finishSummary(id)
+          else if (pendingSummaries.current.has(id)) {
+            pendingSummaries.current.set(id, true)
+            setSummarizing(true)
+          }
+          return accept(result, settings.voiceAssist, null)
+        } catch (error) {
+          finishSummary(id)
+          throw error
+        }
+      }
       const result = await processAudio(audio, settings, stage.snapshotRef.current.bullets, signal)
       if (signal.aborted || sessionVersion.current !== version) return null
       return accept(result, settings.voiceAssist, null)
@@ -126,7 +185,7 @@ export function Presenter() {
     releaseMic: recorder.release,
     cancelHeldMic: recorder.cancelHeld,
     toggleVoice: () => { if (!setup) setSettings(previous => ({ ...previous, voiceAssist: !previous.voiceAssist })) },
-    selectLanguage: language => { if (!setup) change('language', language) },
+    selectLanguage: language => { if (!setup && !fast) change('language', language) },
     toggleRepair: () => { if (!setup) toggleRepair() },
     toggleDemo: () => { if (!setup) setDemoVisible(previous => !previous) },
   })
@@ -160,7 +219,9 @@ export function Presenter() {
     setConfidence(null)
     setDemoTitle(null)
     setMessage(null)
-    stage.update(previous => ({ ...previous, latest_sentence: null, bullets: [], repair: null, speaking: false }))
+    pendingSummaries.current.clear()
+    setSummarizing(false)
+    stage.update(previous => ({ ...previous, latest_sentence: null, bullets: [], repair: null, speaking: false }), { clearBullets: true })
   }
 
   function markdown() {
@@ -186,7 +247,8 @@ export function Presenter() {
   }
 
   const backendLabel = health === undefined ? 'Connecting' : health === null ? 'Backend offline' :
-    health.status === 'warming' ? 'Models warming' : ready ? 'Local AI ready' : 'Models unavailable'
+    health.status === 'warming' || (fast && (kokoro?.status === 'loading' || kokoro?.status === 'pending'))
+      ? 'Models warming' : ready ? 'Local AI ready' : 'Models unavailable'
   const captureLabel = micMuted ? 'Speaker Playing — Mic Muted' : recorder.phase === 'processing' ? 'Processing phrase' :
     recorder.phase === 'recording' ? 'Recording' : recorder.phase === 'listening' ? 'Listening for speech' :
     recorder.mic === 'requesting' ? 'Waiting for mic permission' : recorder.mic === 'ready' ? 'Mic ready' : 'Mic off'
@@ -203,6 +265,7 @@ export function Presenter() {
           <div className="brand"><BrandMark /><span>ClearStage</span></div>
           <div className="header-actions flex flex-wrap items-center gap-2">
             <span className={'status-chip' + (ready ? ' is-ready' : '')}><i />{backendLabel}</span>
+            <button className="button secondary" type="button" onClick={switchMode}>Switch Mode</button>
             <button className="button secondary" type="button" onClick={() => setSetup(true)}>Setup</button>
             <button className="button secondary" type="button" disabled={!stage.connected}
               onClick={() => stage.setHudVisible(!stage.snapshotRef.current.hud_visible)}>
@@ -216,7 +279,7 @@ export function Presenter() {
       <main className="layout-width presenter-main">
         <div className="page-heading">
           <div>
-            <h1>Presenter</h1>
+            <h1>{fast ? 'Fast Voice Clarifier' : 'Presenter'}</h1>
             <p>Keep this view on your laptop. Put Stage on the projector.</p>
           </div>
           <span className={'status-chip' + (stage.connected ? ' is-ready' : '')}><i />{stageStatus}</span>
@@ -244,14 +307,18 @@ export function Presenter() {
 
             <section className="panel output-panel" aria-labelledby="output-heading">
               <header className="card-heading">
-                <h2 id="output-heading">Voice and translation</h2>
+                <h2 id="output-heading">{fast ? 'English voice' : 'Voice and translation'}</h2>
                 <button className={'voice-switch' + (settings.voiceAssist ? ' switch-on' : '')} type="button"
                   role="switch" aria-checked={settings.voiceAssist} onClick={() => change('voiceAssist', !settings.voiceAssist)}>
                   <span className="switch-track" aria-hidden="true" /><span>Voice Assist</span>
                   <kbd aria-hidden="true">V</kbd>
                 </button>
               </header>
-              <div className="output-controls">
+              {fast ? (
+                <div className="output-controls">
+                  <SelectField label="Voice preset" value={fastVoice} choices={FAST_VOICES} change={setFastVoice} />
+                </div>
+              ) : <div className="output-controls">
                 <div className="field">
                   <span>Output language</span>
                   <div className="language-buttons" role="group" aria-label="Output language">
@@ -264,8 +331,10 @@ export function Presenter() {
                   </div>
                 </div>
                 <SelectField label="Voice preset" value={settings.voice} choices={VOICES} change={value => change('voice', value)} />
+              </div>}
+              <div className="engine-label"><i className={!fast && settings.engine === 'edge' ? 'online' : ''} />
+                {fast ? kokoro?.engine === 'omnivoice' ? 'OmniVoice Offline' : 'Kokoro Offline' : ENGINES[settings.engine]}
               </div>
-              <div className="engine-label"><i className={settings.engine === 'edge' ? 'online' : ''} />{ENGINES[settings.engine]}</div>
             </section>
           </div>
 
@@ -283,7 +352,7 @@ export function Presenter() {
                 ) : <p className="muted">The latest accepted phrase will appear here.</p>}
                 {stage.snapshot.repair && <RepairStrip repair={stage.snapshot.repair} />}
               </div>
-              <TimingsPanel timings={telemetry} />
+              <TimingsPanel timings={telemetry} fast={fast} />
               {(demoTitle || (confidence && confidence !== 'low')) && (
                 <div className="feed-meta">
                   {demoTitle ? <span className="demo-tag">Demo · {demoTitle}</span> :
@@ -301,6 +370,7 @@ export function Presenter() {
                   <button className="button secondary" type="button" onClick={clearSession}>Clear Session</button>
                 </div>
               </header>
+              {fast && summarizing && <p className="muted summary-status" role="status">Summarizing…</p>}
               {bullets.length ? (
                 <ul className="summary-list">{bullets.map((bullet, index) => <li key={index} dir="auto">{bullet}</li>)}</ul>
               ) : <p className="muted">Summary bullets appear as you speak.</p>}
@@ -315,7 +385,7 @@ export function Presenter() {
             {!demoError && !presets.length && <p className="muted">Loading demo presets…</p>}
             <div className="demo-actions">
               {presets.map((preset, index) => (
-                <button className="button secondary" type="button" key={preset.id} disabled={busy} onClick={() => demo(preset)}>
+                <button className="button secondary" type="button" key={preset.id} disabled={busy || (fast && !stage.connected)} onClick={() => demo(preset)}>
                   <span>Act {index + 1}</span>{preset.title}
                 </button>
               ))}
@@ -326,7 +396,7 @@ export function Presenter() {
 
       <SetupDrawer open={setup} onClose={() => setSetup(false)} settings={settings} change={change}
         stage={stage.snapshot} changeStage={changes => stage.update(previous => ({ ...previous, ...changes }))}
-        repairVisible={showRepair} toggleRepair={toggleRepair} edgeVersion={health?.edge_tts_version} />
+        repairVisible={showRepair} toggleRepair={toggleRepair} edgeVersion={health?.edge_tts_version} fast={fast} />
     </div>
   )
 }

@@ -21,14 +21,26 @@ fi
 
 export AI_PROVIDER=local
 export HF_HUB_DISABLE_TELEMETRY=1
+install_backend() {
+  if command -v uv >/dev/null; then
+    UV_CACHE_DIR="$PWD/.uv-cache" uv pip install --python .venv/bin/python "$@"
+  else
+    .venv/bin/python -m pip install "$@"
+  fi
+}
+
 if "$setup"; then
   if [[ ! -x .venv/bin/python ]]; then
     python3.12 -m venv .venv
   fi
-  if command -v uv >/dev/null; then
-    UV_CACHE_DIR="$PWD/.uv-cache" uv pip install --python .venv/bin/python -r backend/requirements.txt
-  else
-    .venv/bin/python -m pip install -r backend/requirements.txt
+  install_backend -r backend/requirements.txt
+  mlx_version=$(.venv/bin/python -c 'from importlib.metadata import version; print(version("mlx"))')
+  lm_version=$(.venv/bin/python -c 'from importlib.metadata import version; print(version("mlx-lm"))')
+  fast_constraints=(-r backend/requirements.txt "mlx==$mlx_version" "mlx-lm==$lm_version")
+  english_data='en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl'
+  if ! install_backend "${fast_constraints[@]}" "$english_data" 'kokoro-mlx==0.1.4' &&
+     ! install_backend "${fast_constraints[@]}" "$english_data" 'mlx-audio>=0.4,<1' 'misaki[en]>=0.9.4'; then
+    printf 'Kokoro could not be installed with the existing MLX stack. Mode 1 can use offline OmniVoice.\n' >&2
   fi
   .venv/bin/python -m backend.config
   .venv/bin/python -m backend.build_demo_cache --verify

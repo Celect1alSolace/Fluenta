@@ -11,10 +11,10 @@ import numpy as np
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from .ai_service import Pipeline, Transcript, decode_pcm, parse_model_phrase, verbatim_text
+from .ai_service import FastPipeline, Pipeline, Transcript, decode_pcm, parse_model_phrase, verbatim_text
 from .config import DEMO_CACHE, MAX_UPLOAD_BYTES, ORIGIN, SAMPLE_RATE, WHISPER_FULL, WHISPER_QUANTIZED
 from .main import app
-from .schemas import PhraseOptions
+from .schemas import FastPhraseOptions, PhraseOptions
 from .test_pipeline import browser_audio
 
 ENGLISH_SAMPLE = DEMO_CACHE / "act-2.mp3"
@@ -31,6 +31,53 @@ VALID_PHRASE = json.dumps(
 
 
 class ModelTests(unittest.TestCase):
+    def test_fast_foreground_cleans_speech_without_calling_qwen(self):
+        pipeline = Pipeline()
+        fast = FastPipeline(pipeline)
+        clip = browser_audio(decode_pcm(ENGLISH_SAMPLE.read_bytes()), "webm")
+        with (
+            patch.object(pipeline, "transcribe", return_value=Transcript("um we we brought 17 kits", "en", 0.05, -0.3)) as transcribe,
+            patch.object(pipeline, "clarify") as clarify,
+            patch.object(fast.tts, "speak", return_value=b"fake mp3") as speak,
+        ):
+            result = fast.process(clip, FastPhraseOptions(voice_assist=True, slide_context="17 kits"))
+        self.assertEqual(transcribe.call_args.args[1:], ("17 kits", "en"))
+        clarify.assert_not_called()
+        speak.assert_called_once_with("We brought 17 kits", "keynote_male")
+        self.assertEqual(result.clarified_text, result.translated_text)
+        self.assertIsNone(result.summary_bullet)
+        self.assertEqual(set(result.latency_ms.model_dump()), {"asr", "tts", "total"})
+
+    def test_fast_low_confidence_has_no_audio(self):
+        pipeline = Pipeline()
+        fast = FastPipeline(pipeline)
+        clip = browser_audio(decode_pcm(ENGLISH_SAMPLE.read_bytes()), "webm")
+        with (
+            patch.object(pipeline, "transcribe", return_value=Transcript("uncertain words", "en", 0.8, -1.5)),
+            patch.object(fast.tts, "speak") as speak,
+        ):
+            result = fast.process(clip, FastPhraseOptions(voice_assist=True))
+        self.assertEqual(result.confidence, "low")
+        self.assertIsNone(result.audio_base64)
+        speak.assert_not_called()
+
+    def test_fast_summary_enforces_token_limit_and_filters_non_bullets(self):
+        pipeline = Pipeline()
+        tokenizer = Mock()
+        fast = FastPipeline(pipeline)
+        fast.summary_model = (object(), tokenizer)
+        bullet = "The team brought seventeen kits to Tashkent."
+        generate = Mock(side_effect=[json.dumps({"bullet": value}) for value in (None, bullet, bullet, "too short")])
+        recent = ["A", "B", "C", bullet]
+        with patch.dict(sys.modules, {"mlx_lm": SimpleNamespace(generate=generate, load=Mock())}):
+            self.assertIsNone(fast.summarize("Thanks. Moving on.", recent))
+            self.assertIsNone(fast.summarize("We brought the kits.", recent))
+            self.assertEqual(fast.summarize("We brought 17 kits.", []), bullet)
+            self.assertIsNone(fast.summarize("We brought 17 kits.", []))
+        self.assertTrue(all(call.kwargs["max_tokens"] == 48 for call in generate.call_args_list))
+        context = json.loads(tokenizer.apply_chat_template.call_args_list[0].args[0][1]["content"])
+        self.assertEqual(context["recent_bullets"], recent[-3:])
+
     def test_verbatim_cleanup_keeps_words_and_only_repairs_slide_terms(self):
         self.assertEqual(
             verbatim_text("Uh, we we showed Clear Stage to 17 people.", "We showed ClearStage to 17 people.", "ClearStage"),
@@ -144,12 +191,52 @@ class APITests(unittest.TestCase):
         patcher = patch.object(Pipeline, "warm_up")
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.enterContext(patch.object(FastPipeline, "warm_up"))
         self.client = self.enterContext(TestClient(app))
         self.client.portal.call(self.wait_for_warmup)
 
     @staticmethod
     async def wait_for_warmup():
         await app.state.warmup
+
+    def test_fast_warmup_is_opt_in_and_reused(self):
+        self.assertIsNone(app.state.fast_warmup)
+        self.assertEqual(self.client.post("/api/fast-warmup").status_code, 202)
+        first = app.state.fast_warmup
+        self.assertIsNotNone(first)
+        self.assertEqual(self.client.post("/api/fast-warmup").status_code, 202)
+        self.assertIs(app.state.fast_warmup, first)
+
+    def test_fast_summary_sync_preserves_bullets_on_new_snapshots_and_clear(self):
+        headers = {"Origin": ORIGIN}
+        bullet = "The team brought seventeen kits to Tashkent."
+        with (
+            self.client.websocket_connect("/ws/stage?role=presenter", headers=headers) as presenter,
+            self.client.websocket_connect("/ws/stage", headers=headers) as viewer,
+            patch.object(Pipeline, "transcribe", return_value=Transcript("We brought 17 kits.", "en", 0.1, -0.2)),
+            patch.object(FastPipeline, "summarize", return_value=bullet) as summarize,
+        ):
+            initial = presenter.receive_json()
+            viewer.receive_json()
+            response = self.client.post(
+                "/api/fast-revoice",
+                files={"audio": ("clip.webm", browser_audio(decode_pcm(ENGLISH_SAMPLE.read_bytes()), "webm"), "audio/webm")},
+                data={"recent_bullets": "[]", "voice_assist": "false"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertIsNone(response.json()["summary_bullet"])
+            request_id = response.headers["X-ClearStage-Request-Id"]
+            summarize.assert_called_once_with("We brought 17 kits.", [])
+            event = {"type": "fast_summary", "request_id": request_id, "bullet": bullet, "bullets": [bullet]}
+            self.assertEqual(presenter.receive_json(), event)
+            self.assertEqual(viewer.receive_json(), event)
+            presenter.send_json({"fast_stage": {**initial, "latest_sentence": "We brought 17 kits."}})
+            self.assertEqual(viewer.receive_json()["bullets"], [bullet])
+            presenter.send_json({"fast_stage": initial, "clear_bullets": True})
+            self.assertEqual(viewer.receive_json()["bullets"], [])
+            self.client.portal.call(app.state.stage.finish_summary, 0, request_id, bullet)
+            with self.client.websocket_connect("/ws/stage", headers=headers) as reconnected:
+                self.assertEqual(reconnected.receive_json()["bullets"], [])
 
     def test_browser_uploads_and_tts_failure(self):
         audio = decode_pcm(ENGLISH_SAMPLE.read_bytes())
