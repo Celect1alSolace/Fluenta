@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -16,7 +17,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.responses import JSONResponse
 
-from .ai_service import AIUnavailable, AudioTooLong, FastPipeline, Pipeline, normalized_bullet
+from .ai_service import AIUnavailable, AudioTooLong, FastPipeline, Pipeline, normalized_bullet, speech_words
 from .config import DEMO_CACHE, MAX_UPLOAD_BYTES, ORIGIN
 from .demo import PRESETS, play_demo
 from .schemas import FastPhraseOptions, FastPhraseResult, FastStageUpdate, HudVisibility, PhraseOptions, PhraseResult, StageSnapshot
@@ -24,6 +25,7 @@ from .tts_service import EDGE_TTS_VERSION
 
 LOG = logging.getLogger(__name__)
 REQUEST_ID_HEADER = "X-ClearStage-Request-Id"
+SENTENCE_END = re.compile(r"""[.!?]+["'”’)\]]*(?=\s|$)""")
 
 
 class UploadTooLarge(MultiPartException):
@@ -36,6 +38,9 @@ class StageHub:
         self.viewers: set[WebSocket] = set()
         self.presenter: WebSocket | None = None
         self.summary_revision = 0
+        self.summary_buffer: list[str] = []
+        self.summary_bullets: dict[str, str] = {}
+        self.summary_lock = asyncio.Lock()
         self.lock = asyncio.Lock()
 
     async def send_snapshot(self, socket: WebSocket, payload: str | None = None) -> bool:
@@ -81,22 +86,43 @@ class StageHub:
             bullets = self.snapshot.bullets
             if update.clear_bullets:
                 self.summary_revision += 1
+                self.summary_buffer.clear()
+                self.summary_bullets.clear()
                 bullets = []
             if update.demo_bullet:
+                self.summary_bullets.setdefault(normalized_bullet(update.demo_bullet), update.demo_bullet)
                 bullets = [*bullets, update.demo_bullet][-5:]
             # Foreground snapshots cannot roll back a summary finished by the worker.
             self.snapshot = update.fast_stage.model_copy(update={"bullets": bullets, "hud_visible": self.snapshot.hud_visible})
             await self.broadcast()
 
+    def buffer_summary(self, revision: int, phrase: str) -> str | None:
+        if revision != self.summary_revision:
+            return None
+        self.summary_buffer.append(phrase)
+        text = "\n".join(self.summary_buffer)
+        if len(speech_words(text)) < 25 and len(SENTENCE_END.findall(text)) < 2:
+            return None
+        self.summary_buffer.clear()
+        return text
+
+    def summary_history(self) -> list[str]:
+        for bullet in self.snapshot.bullets:
+            self.summary_bullets.setdefault(normalized_bullet(bullet), bullet)
+        return list(self.summary_bullets.values())
+
     async def finish_summary(self, revision: int, request_id: str, bullet: str | None) -> None:
         async with self.lock:
             if revision != self.summary_revision:
                 return
-            normalized = {normalized_bullet(item) for item in self.snapshot.bullets}
-            if bullet and normalized_bullet(bullet) in normalized:
-                bullet = None
             if bullet:
-                self.snapshot = self.snapshot.model_copy(update={"bullets": [*self.snapshot.bullets, bullet][-5:]})
+                self.summary_history()
+                key = normalized_bullet(bullet)
+                if key in self.summary_bullets:
+                    bullet = None
+                else:
+                    self.summary_bullets[key] = bullet
+                    self.snapshot = self.snapshot.model_copy(update={"bullets": [*self.snapshot.bullets, bullet][-5:]})
             payload = json.dumps({
                 "type": "fast_summary", "request_id": request_id, "bullet": bullet, "bullets": self.snapshot.bullets,
             })
@@ -111,6 +137,7 @@ class StageHub:
             if self.presenter is socket:
                 self.presenter = None
                 self.summary_revision += 1
+                self.summary_buffer.clear()
                 if self.snapshot.speaking:
                     self.snapshot = self.snapshot.model_copy(update={"speaking": False})
                     await self.broadcast()
@@ -239,15 +266,23 @@ async def process_audio(request: Request):
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-async def summarize_in_background(state, revision: int, request_id: str, text: str, recent: list[str]) -> None:
-    if revision != state.stage.summary_revision:
+async def summarize_in_background(state, revision: int, request_id: str, text: str | None) -> None:
+    hub = state.stage
+    if text is None:
+        # The Presenter expects one acknowledgement per accepted clip, including buffered ones.
+        await hub.finish_summary(revision, request_id, None)
         return
-    try:
-        bullet = await asyncio.get_running_loop().run_in_executor(state.worker, state.fast.summarize, text, recent)
-    except Exception:
-        LOG.exception("Mode 1 background summary failed")
-        bullet = None
-    await state.stage.finish_summary(revision, request_id, bullet)
+    async with hub.summary_lock:
+        if revision != hub.summary_revision:
+            return
+        try:
+            bullet = await asyncio.get_running_loop().run_in_executor(
+                state.worker, state.fast.summarize, text, hub.summary_history(),
+            )
+        except Exception:
+            LOG.exception("Mode 1 background summary failed")
+            bullet = None
+        await hub.finish_summary(revision, request_id, bullet)
 
 
 @app.post("/api/fast-warmup", status_code=202)
@@ -281,9 +316,10 @@ async def fast_revoice(request: Request, response: Response, background: Backgro
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except AIUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if result.clarified_text:
-        response.headers[REQUEST_ID_HEADER] = request_id
-        background.add_task(summarize_in_background, state, revision, request_id, result.clarified_text, options.recent_bullets)
+        if result.confidence != "low" and result.clarified_text:
+            text = state.stage.buffer_summary(revision, result.clarified_text)
+            response.headers[REQUEST_ID_HEADER] = request_id
+            background.add_task(summarize_in_background, state, revision, request_id, text)
     return result
 
 

@@ -111,16 +111,21 @@ class ModelTests(unittest.TestCase):
         fast = FastPipeline(pipeline)
         fast.summary_model = (object(), tokenizer)
         bullet = "The team brought seventeen kits to Tashkent."
-        generate = Mock(side_effect=[json.dumps({"bullet": value}) for value in (None, bullet, bullet, "too short")])
-        recent = ["A", "B", "C", bullet]
+        generate = Mock(side_effect=[json.dumps({"bullet": value}) for value in (
+            None, bullet, bullet, "too short", "Our team trained eleven volunteers in May across all three pilot regions.",
+            "User is discussing new workshop plans.", "THE SPEAKER IS sharing next quarter's forecast.",
+        )])
+        recent = [bullet, "A", "B", "C", "D", "E"]
         with patch.dict(sys.modules, {"mlx_lm": SimpleNamespace(generate=generate, load=Mock())}):
             self.assertIsNone(fast.summarize("Thanks. Moving on.", recent))
             self.assertIsNone(fast.summarize("We brought the kits.", recent))
             self.assertEqual(fast.summarize("We brought 17 kits.", []), bullet)
             self.assertIsNone(fast.summarize("We brought 17 kits.", []))
+            for _ in range(3):
+                self.assertIsNone(fast.summarize("We brought 17 kits.", []))
         self.assertTrue(all(call.kwargs["max_tokens"] == 48 for call in generate.call_args_list))
         context = json.loads(tokenizer.apply_chat_template.call_args_list[0].args[0][1]["content"])
-        self.assertEqual(context["recent_bullets"], recent[-3:])
+        self.assertEqual(context["session_bullets"], recent)
 
     def test_verbatim_cleanup_keeps_words_and_only_repairs_slide_terms(self):
         self.assertEqual(
@@ -254,33 +259,92 @@ class APITests(unittest.TestCase):
     def test_fast_summary_sync_preserves_bullets_on_new_snapshots_and_clear(self):
         headers = {"Origin": ORIGIN}
         bullet = "The team brought seventeen kits to Tashkent."
+        phrases = [
+            "We brought 17 kits.", "We shared them in Tashkent.", "This stays in the buffer.",
+            "Now we have a fresh start.", "Here is the next point.",
+        ]
+        clip = browser_audio(decode_pcm(ENGLISH_SAMPLE.read_bytes()), "webm")
         with (
             self.client.websocket_connect("/ws/stage?role=presenter", headers=headers) as presenter,
             self.client.websocket_connect("/ws/stage", headers=headers) as viewer,
-            patch.object(Pipeline, "transcribe", return_value=Transcript("We brought 17 kits.", "en", 0.1, -0.2)),
+            patch.object(Pipeline, "transcribe", side_effect=[Transcript(text, "en", 0.1, -0.2) for text in phrases]),
             patch.object(FastPipeline, "summarize", return_value=bullet) as summarize,
         ):
             initial = presenter.receive_json()
             viewer.receive_json()
-            response = self.client.post(
-                "/api/fast-revoice",
-                files={"audio": ("clip.webm", browser_audio(decode_pcm(ENGLISH_SAMPLE.read_bytes()), "webm"), "audio/webm")},
-                data={"recent_bullets": "[]", "voice_assist": "false"},
-            )
-            self.assertEqual(response.status_code, 200)
-            self.assertIsNone(response.json()["summary_bullet"])
-            request_id = response.headers["X-ClearStage-Request-Id"]
-            summarize.assert_called_once_with("We brought 17 kits.", [])
+
+            def post_phrase():
+                response = self.client.post(
+                    "/api/fast-revoice", files={"audio": ("clip.webm", clip, "audio/webm")},
+                    data={"recent_bullets": "[]", "voice_assist": "false"},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIsNone(response.json()["summary_bullet"])
+                return response.headers["X-ClearStage-Request-Id"]
+
+            request_id = post_phrase()
+            summarize.assert_not_called()
+            self.assertEqual(presenter.receive_json(), {
+                "type": "fast_summary", "request_id": request_id, "bullet": None, "bullets": [],
+            })
+            request_id = post_phrase()
+            summarize.assert_called_once_with("\n".join(phrases[:2]), [])
             event = {"type": "fast_summary", "request_id": request_id, "bullet": bullet, "bullets": [bullet]}
             self.assertEqual(presenter.receive_json(), event)
             self.assertEqual(viewer.receive_json(), event)
             presenter.send_json({"fast_stage": {**initial, "latest_sentence": "We brought 17 kits."}})
             self.assertEqual(viewer.receive_json()["bullets"], [bullet])
+            request_id = post_phrase()
+            self.assertEqual(presenter.receive_json()["request_id"], request_id)
             presenter.send_json({"fast_stage": initial, "clear_bullets": True})
             self.assertEqual(viewer.receive_json()["bullets"], [])
             self.client.portal.call(app.state.stage.finish_summary, 0, request_id, bullet)
             with self.client.websocket_connect("/ws/stage", headers=headers) as reconnected:
                 self.assertEqual(reconnected.receive_json()["bullets"], [])
+            request_id = post_phrase()
+            self.assertEqual(presenter.receive_json()["request_id"], request_id)
+            self.assertEqual(summarize.call_count, 1)
+            request_id = post_phrase()
+            self.assertEqual(presenter.receive_json()["request_id"], request_id)
+            self.assertEqual(summarize.call_args.args, ("\n".join(phrases[3:]), []))
+
+    def test_fast_summary_passes_full_history_and_rejects_a_duplicate_off_stage(self):
+        first = "Seventeen kits helped train our newest volunteers."
+        bullets = [
+            first, "The team opened two workshops in April.", "The team trained six volunteers in June.",
+            "A second team tested the revised guide.", "Weekly training starts next month.",
+            "Registration opens on the first of May.",
+        ]
+        words = (
+            "The first group trained in the morning and taught the participants how to assemble each kit "
+            "while another volunteer recorded every question for future workshops"
+        )
+        first_chunk, second_chunk = words.rsplit(" ", 1)
+        second_chunk = second_chunk.capitalize()
+        clip = browser_audio(decode_pcm(ENGLISH_SAMPLE.read_bytes()), "webm")
+        with (
+            self.client.websocket_connect("/ws/stage?role=presenter", headers={"Origin": ORIGIN}) as presenter,
+            self.client.websocket_connect("/ws/stage", headers={"Origin": ORIGIN}) as viewer,
+            patch.object(Pipeline, "transcribe", side_effect=[
+                Transcript(text, "en", 0.1, -0.2) for text in (first_chunk, second_chunk)
+            ]),
+            patch.object(FastPipeline, "summarize", return_value=first.upper()) as summarize,
+        ):
+            initial = presenter.receive_json()
+            viewer.receive_json()
+            for bullet in bullets:
+                presenter.send_json({"fast_stage": initial, "demo_bullet": bullet})
+                snapshot = viewer.receive_json()
+            self.assertEqual(snapshot["bullets"], bullets[-5:])
+            for expected_calls in (0, 1):
+                response = self.client.post("/api/fast-revoice", files={"audio": ("clip.webm", clip, "audio/webm")})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(presenter.receive_json(), {
+                    "type": "fast_summary", "request_id": response.headers["X-ClearStage-Request-Id"],
+                    "bullet": None, "bullets": bullets[-5:],
+                })
+                self.assertEqual(summarize.call_count, expected_calls)
+            summarize.assert_called_once_with(f"{first_chunk}\n{second_chunk}", bullets)
 
     def test_browser_uploads_and_tts_failure(self):
         audio = decode_pcm(ENGLISH_SAMPLE.read_bytes())
