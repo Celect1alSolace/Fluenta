@@ -1,21 +1,24 @@
 const FRAME_SIZE = Math.round(sampleRate * 0.01)
-const PRE_ROLL_SIZE = 24 * FRAME_SIZE
+const PRE_ROLL_SIZE = 25 * FRAME_SIZE
 const MIN_SPEECH_FRAMES = 50
 const MAX_CLIP_SIZE = Math.floor(sampleRate * 6 / FRAME_SIZE) * FRAME_SIZE
+const SIMULTANEOUS_MAX_CLIP_SIZE = 750 * FRAME_SIZE
+const CLAUSE_HUNT_START = 420 * FRAME_SIZE
 
 class VadProcessor extends AudioWorkletProcessor {
   constructor() {
     super()
     this.frame = new Int16Array(FRAME_SIZE)
     this.preRoll = new Int16Array(PRE_ROLL_SIZE)
-    this.clip = new Int16Array(MAX_CLIP_SIZE)
+    this.clip = new Int16Array(SIMULTANEOUS_MAX_CLIP_SIZE)
     this.mode = 'off'
     this.port.onmessage = ({ data }) => {
       if (this.generation !== data.generation) this.reset()
       this.generation = data.generation
       this.mode = data.mode
-      this.silenceFrames = this.mode === 'simultaneous' ? 55 : 70
-      this.clipLimit = this.mode === 'simultaneous' ? 350 * FRAME_SIZE : MAX_CLIP_SIZE
+      this.simultaneous = this.mode === 'simultaneous'
+      this.preRollLimit = this.simultaneous ? PRE_ROLL_SIZE : 24 * FRAME_SIZE
+      this.clipLimit = this.simultaneous ? SIMULTANEOUS_MAX_CLIP_SIZE : MAX_CLIP_SIZE
       this.threshold = 0.054 - 0.0005 * data.sensitivity
     }
   }
@@ -26,6 +29,7 @@ class VadProcessor extends AudioWorkletProcessor {
     this.preRollLength = 0
     this.preRollCursor = 0
     this.clipLength = 0
+    this.leadingSamples = 0
     this.speechFrames = 0
     this.quietFrames = 0
     this.recording = false
@@ -57,6 +61,7 @@ class VadProcessor extends AudioWorkletProcessor {
       this.clip.set(this.preRoll.subarray(start, end))
       this.clip.set(this.preRoll.subarray(0, this.preRollLength - (end - start)), end - start)
       this.clipLength = this.preRollLength
+      this.leadingSamples = this.preRollLength
       this.recording = true
       this.port.postMessage({ type: 'speech', generation: this.generation })
     }
@@ -65,19 +70,25 @@ class VadProcessor extends AudioWorkletProcessor {
       this.quietFrames = voiced ? 0 : this.quietFrames + 1
       this.clip.set(this.frame, this.clipLength)
       this.clipLength += FRAME_SIZE
+      const clauseHunt = this.simultaneous && this.clipLength - this.leadingSamples >= CLAUSE_HUNT_START
+      const silenceFrames = this.simultaneous ? (clauseHunt ? 22 : 65) : 70
+      const paused = this.quietFrames >= silenceFrames
       const atLimit = this.clipLength === this.clipLimit
-      if (atLimit || this.quietFrames === this.silenceFrames) {
+      if (paused || atLimit) {
         // A tail after a hard cut belongs to the speech that already met the minimum.
         const accepted = this.speechFrames >= MIN_SPEECH_FRAMES || (this.continuation && this.speechFrames > 0)
-        const continues = atLimit && this.quietFrames < this.silenceFrames &&
-          (this.mode !== 'single' || !accepted)
+        const continues = atLimit && !paused && (this.mode !== 'single' || !accepted)
         this.finish(accepted, continues)
+        if (clauseHunt && paused) {
+          // Reuse the quiet part of the breath as pre-roll without repeating the last syllable.
+          this.preRollLength = Math.min(this.preRollLength, (silenceFrames - 1) * FRAME_SIZE)
+        }
       }
     }
     if (this.mode !== 'off') {
       this.preRoll.set(this.frame, this.preRollCursor)
       this.preRollCursor = (this.preRollCursor + FRAME_SIZE) % PRE_ROLL_SIZE
-      this.preRollLength = Math.min(this.preRollLength + FRAME_SIZE, PRE_ROLL_SIZE)
+      this.preRollLength = Math.min(this.preRollLength + FRAME_SIZE, this.preRollLimit)
     }
   }
 
@@ -94,6 +105,7 @@ class VadProcessor extends AudioWorkletProcessor {
     this.recording = continues
     this.continuation = continues && (accepted || this.continuation)
     this.clipLength = 0
+    this.leadingSamples = 0
     this.speechFrames = 0
     if (!continues) this.quietFrames = 0
   }

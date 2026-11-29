@@ -11,7 +11,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from .ai_service import FastPipeline, Pipeline, Transcript, decode_pcm, matches_speaker_echo, parse_model_phrase, verbatim_text
+from .ai_service import FastPipeline, Pipeline, Transcript, decode_pcm, matches_speaker_echo, parse_model_phrase, reliable_transcript, verbatim_text
 from .config import DEMO_CACHE, MAX_UPLOAD_BYTES, ORIGIN, SAMPLE_RATE, WHISPER_FULL, WHISPER_QUANTIZED
 from .main import app
 from .schemas import FastPhraseOptions, PhraseOptions
@@ -31,6 +31,41 @@ VALID_PHRASE = json.dumps(
 
 
 class ModelTests(unittest.TestCase):
+    def test_generic_whisper_signoffs_need_clear_speech(self):
+        quiet = np.full(SAMPLE_RATE, 120, dtype=np.int16)
+        loud = np.full(SAMPLE_RATE, 600, dtype=np.int16)
+        for text in ("Stories.", "Thank you!", "Thanks for watching.", "Bye.", "You."):
+            with self.subTest(text=text):
+                self.assertFalse(reliable_transcript(Transcript(text, "en", 0.05, -0.3), quiet))
+                self.assertFalse(reliable_transcript(Transcript(text, "en", 0.66, -0.3), loud))
+                self.assertFalse(reliable_transcript(Transcript(text, "en", 0.05, -1.1), loud))
+                self.assertTrue(reliable_transcript(Transcript(text, "en", 0.05, -0.3), loud))
+        self.assertTrue(reliable_transcript(Transcript("Budget.", "en", 0.05, -0.3), quiet))
+
+    def test_quiet_hallucinations_skip_generation_in_both_pipelines(self):
+        pipeline = Pipeline()
+        fast = FastPipeline(pipeline)
+        quiet = np.full(SAMPLE_RATE, 120, dtype=np.int16)
+        with (
+            patch("backend.ai_service.decode_pcm", return_value=quiet),
+            patch("backend.ai_service.contains_speech", return_value=True),
+            patch.object(pipeline, "transcribe", return_value=Transcript("Stories.", "en", 0.1, -0.3)),
+            patch.object(pipeline, "clarify") as clarify,
+            patch.object(pipeline, "synthesize") as synthesize,
+            patch.object(fast.tts, "speak") as speak,
+        ):
+            for outcome in (
+                pipeline.process(b"quiet", PhraseOptions(voice_assist=True)),
+                fast.process(b"quiet", FastPhraseOptions(voice_assist=True)),
+            ):
+                self.assertEqual(outcome.confidence, "low")
+                self.assertIsNone(outcome.clarified_text)
+                self.assertIsNone(outcome.translated_text)
+                self.assertIsNone(outcome.summary_bullet)
+                self.assertIsNone(outcome.audio_base64)
+        for generation in (clarify, synthesize, speak):
+            generation.assert_not_called()
+
     def test_echo_overlap_counts_normalized_words_at_the_threshold(self):
         spoken = ["ONE two three four five six seven", "eight nine ten eleven twelve thirteen"]
         transcript = "one two three four five six seven eight nine ten eleven twelve thirteen a b c d e f g"

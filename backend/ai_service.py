@@ -60,6 +60,10 @@ REPEATED_START = re.compile(
 )
 AMBIGUOUS_REPETITIONS = {"had", "has", "have", "that", "is", "very", "really", "so", "так", "очень"}
 THINK_BLOCK = re.compile(r"\A(?:\s*<think>.*?</think>)+", re.DOTALL)
+GENERIC_WHISPER_SIGNOFFS = {
+    "stories", "thank you", "thanks", "thanks for watching", "thank you for watching", "bye", "you",
+}
+LOW_ENERGY_RMS = 200  # Signed 16-bit PCM, about -44 dBFS.
 
 
 class UndecodableAudio(ValueError):
@@ -82,12 +86,17 @@ class Transcript:
     avg_logprob: float
 
 
-def reliable_transcript(transcript: Transcript) -> bool:
-    return (
+def reliable_transcript(transcript: Transcript, pcm: np.ndarray) -> bool:
+    if not (
         transcript.no_speech_prob < 0.6
         and transcript.avg_logprob >= -1.0
         and any(char.isalpha() for char in transcript.text)
-    )
+    ):
+        return False
+    if " ".join(speech_words(transcript.text)) in GENERIC_WHISPER_SIGNOFFS:
+        samples = pcm.astype(np.float32)
+        return bool(samples.size and np.sqrt(np.mean(np.square(samples))) >= LOW_ENERGY_RMS)
+    return True
 
 
 def whisper_decode(repo: str, samples: np.ndarray, prompt: str, source_language: str | None) -> Transcript:
@@ -377,7 +386,7 @@ class Pipeline:
                 language = transcription.language
                 phrase = low_phrase(language)
                 echo_filtered = matches_speaker_echo(raw, options.recent_spoken_texts)
-                if not echo_filtered and reliable_transcript(transcription):
+                if not echo_filtered and reliable_transcript(transcription, pcm):
                     phrase = self.clarify(raw, language, options)
             except Exception as exc:
                 LOG.exception("Local transcription or clarification failed")
@@ -448,7 +457,7 @@ class FastPipeline:
                 transcription = self.pipeline.transcribe(pcm, options.slide_context, "en")
                 raw = transcription.text.strip()
                 echo_filtered = matches_speaker_echo(raw, options.recent_spoken_texts)
-                if not echo_filtered and reliable_transcript(transcription):
+                if not echo_filtered and reliable_transcript(transcription, pcm):
                     cleaned = fast_cleanup(raw)
                     if len(cleaned) <= 600 and any(char.isalpha() for char in cleaned):
                         clarified = cleaned

@@ -79,7 +79,7 @@ export function SetupDrawer({ open, onClose, settings, change, stage, changeStag
               <input type="range" aria-label="Mic sensitivity" min={0} max={100} step={1} value={settings.sensitivity}
                 onChange={event => change('sensitivity', event.target.valueAsNumber)} />
               <small>{settings.delivery === 'simultaneous'
-                ? 'Sends after 0.55 s of quiet or every 3.5 s during continuous speech.'
+                ? 'Pauses need 0.65 s of quiet. After 4.2 s, a brief breath can send the clip, with a 7.5 s limit.'
                 : 'At least 0.5 s of speech, followed by 0.7 s of quiet.'}</small>
             </label>
           </>}
