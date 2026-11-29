@@ -142,6 +142,7 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
     mode: settings.capture,
     sensitivity: settings.sensitivity,
     ready,
+    voiceAssist: settings.voiceAssist,
     process: async (audio, signal) => {
       const version = sessionVersion.current
       if (fast) {
@@ -212,6 +213,7 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
 
   function clearSession() {
     sessionVersion.current += 1
+    recorder.clearPending()
     lastRepair.current = null
     setHistory([])
     setCopied(false)
@@ -290,7 +292,10 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
             <section className="panel capture-panel" aria-labelledby="capture-heading">
               <header className="card-heading">
                 <h2 id="capture-heading">Microphone</h2>
-                <span className={'status-chip capture-status phase-' + recorder.phase}><i />{captureLabel}</span>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {recorder.queued > 0 && <span className="status-chip muted" role="status">Queued: {recorder.queued}</span>}
+                  <span className={'status-chip capture-status phase-' + recorder.phase}><i />{captureLabel}</span>
+                </div>
               </header>
               <div className="capture-control">
                 <Waveform active={recorder.phase === 'recording' || recorder.phase === 'listening'} />
@@ -385,7 +390,7 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
             {!demoError && !presets.length && <p className="muted">Loading demo presets…</p>}
             <div className="demo-actions">
               {presets.map((preset, index) => (
-                <button className="button secondary" type="button" key={preset.id} disabled={busy || (fast && !stage.connected)} onClick={() => demo(preset)}>
+                <button className="button secondary" type="button" key={preset.id} disabled={busy || recorder.inFlight || (fast && !stage.connected)} onClick={() => demo(preset)}>
                   <span>Act {index + 1}</span>{preset.title}
                 </button>
               ))}

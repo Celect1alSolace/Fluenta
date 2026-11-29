@@ -57,7 +57,7 @@ export function SetupDrawer({ open, onClose, settings, change, stage, changeStag
               <span className="field-value">Mic sensitivity <output>{settings.sensitivity}%</output></span>
               <input type="range" aria-label="Mic sensitivity" min={0} max={100} step={1} value={settings.sensitivity}
                 onChange={event => change('sensitivity', event.target.valueAsNumber)} />
-              <small>At least 0.7 s of speech, followed by 1.1 s of quiet.</small>
+              <small>At least 0.5 s of speech, followed by 0.7 s of quiet.</small>
             </label>
           )}
         </section>

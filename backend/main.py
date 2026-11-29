@@ -203,8 +203,8 @@ async def read_audio_form(request: Request) -> tuple[bytes, dict]:
         if not isinstance(audio, UploadFile):
             raise HTTPException(status_code=422, detail="Missing audio upload")
         mime = (audio.content_type or "").partition(";")[0].lower()
-        if mime not in ("audio/webm", "audio/mp4"):
-            raise HTTPException(status_code=415, detail="Expected audio/webm or audio/mp4")
+        if mime not in ("audio/webm", "audio/mp4", "audio/wav"):
+            raise HTTPException(status_code=415, detail="Expected audio/webm, audio/mp4, or audio/wav")
         return await audio.read(), fields
     finally:
         await form.close()

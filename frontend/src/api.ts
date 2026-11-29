@@ -118,9 +118,14 @@ export const getPresets = (signal: AbortSignal) => request<DemoPreset[]>('/api/d
 export const playPreset = (id: string, signal: AbortSignal) =>
   request<Phrase>('/api/demo-presets/play/' + encodeURIComponent(id), { method: 'POST', signal })
 
+function audioFilename(audio: Blob) {
+  if (audio.type === 'audio/wav') return 'phrase.wav'
+  return audio.type.startsWith('audio/mp4') ? 'phrase.mp4' : 'phrase.webm'
+}
+
 export function processAudio(audio: Blob, settings: Settings, bullets: string[], signal: AbortSignal) {
   const form = new FormData()
-  form.set('audio', audio, audio.type.startsWith('audio/mp4') ? 'phrase.mp4' : 'phrase.webm')
+  form.set('audio', audio, audioFilename(audio))
   form.set('voice_assist', String(settings.voiceAssist))
   form.set('target_language', settings.language)
   if (settings.sourceLanguage !== 'default') form.set('source_language', settings.sourceLanguage)
@@ -135,7 +140,7 @@ export function processAudio(audio: Blob, settings: Settings, bullets: string[],
 
 export function fastRevoice(audio: Blob, settings: Settings, voice: FastVoice, bullets: string[], id: string, signal: AbortSignal) {
   const form = new FormData()
-  form.set('audio', audio, audio.type.startsWith('audio/mp4') ? 'phrase.mp4' : 'phrase.webm')
+  form.set('audio', audio, audioFilename(audio))
   form.set('voice_assist', String(settings.voiceAssist))
   form.set('voice_preset', voice)
   form.set('slide_context', settings.keywords)
