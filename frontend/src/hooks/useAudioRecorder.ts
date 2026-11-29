@@ -6,26 +6,33 @@ export const RETRY_MESSAGE = "Didn't catch that — please repeat phrase."
 const RECORDING_LIMIT_MS = 10_500
 const VAD_SAMPLE_RATE = 16_000
 const ECHO_COOLDOWN_MS = 350
+const ECHO_HISTORY_MS = 8_000
 const MIME_TYPES = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
 
 type Phase = 'idle' | 'listening' | 'recording' | 'processing' | 'playing' | 'cooldown'
 type Mic = 'off' | 'requesting' | 'ready'
 type RecordingSource = 'hold' | 'toggle'
-type VadMode = 'off' | 'continuous' | 'single'
+type VadMode = 'off' | 'continuous' | 'simultaneous' | 'single'
 type VadMessage = { generation: number } & (
   { type: 'speech' } |
   { type: 'discard'; continues: boolean; retry: boolean } |
   { type: 'phrase'; continues: boolean; pcm: ArrayBuffer }
 )
-export type RecorderView = { phase: Phase; mic: Mic; autoArmed: boolean; queued: number; inFlight: boolean }
-export type Playback = { base64: string; mime: string; setSpeaking: (speaking: boolean) => void }
+export type RecorderView = {
+  phase: Phase; mic: Mic; autoArmed: boolean; queued: number; inFlight: boolean; playing: boolean
+}
+export type Playback = { base64: string; mime: string; text: string; setSpeaking: (speaking: boolean) => void }
 type AudioJob = (signal: AbortSignal) => Promise<Playback | null>
+type QueuedJob = { run: AudioJob; mode: Exclude<VadMode, 'off'> }
+type SpokenClip = { text: string; endedAt: number | null }
 type Options = {
   mode: CaptureMode
   sensitivity: number
   ready: boolean
   voiceAssist: boolean
-  process: (audio: Blob, signal: AbortSignal) => Promise<Playback | null>
+  simultaneous: boolean
+  playbackRate: number
+  process: (audio: Blob, signal: AbortSignal, recentSpokenTexts: string[]) => Promise<Playback | null>
   setMessage: (message: string | null) => void
 }
 type Recording = {
@@ -35,7 +42,7 @@ type Recording = {
   timer: number
 }
 
-const INITIAL_VIEW: RecorderView = { phase: 'idle', mic: 'off', autoArmed: false, queued: 0, inFlight: false }
+const INITIAL_VIEW: RecorderView = { phase: 'idle', mic: 'off', autoArmed: false, queued: 0, inFlight: false, playing: false }
 
 function wavBlob(pcm: ArrayBuffer) {
   const header = new DataView(new ArrayBuffer(44))
@@ -71,9 +78,13 @@ class AudioRecorder {
   private held = false
   private command = 0
   private capture: Recording | null = null
-  private queue: AudioJob[] = []
-  private job: { controller: AbortController; continuous: boolean } | null = null
-  private playbackPhase: 'playing' | 'cooldown' | null = null
+  private queue: QueuedJob[] = []
+  private job: { controller: AbortController; mode: QueuedJob['mode'] } | null = null
+  private playbackQueue: Playback[] = []
+  private playback: { controller: AbortController; simultaneous: boolean; player?: HTMLAudioElement } | null = null
+  private drainingPlayback = false
+  private coolingDown = false
+  private recentSpoken: SpokenClip[] = []
   private disposed = false
 
   constructor(private options: () => Options, private render: (view: RecorderView) => void) {
@@ -89,27 +100,37 @@ class AudioRecorder {
       this.syncCapture({ autoArmed: false })
       return
     }
+    this.updatePlaybackRate()
+    this.drainQueue()
     this.syncCapture()
   }
 
   private syncCapture({ mic = this.view.mic, autoArmed = this.view.autoArmed } = {}) {
     if (this.disposed) return
-    const { ready, voiceAssist } = this.options()
-    const listening = this.vadNode && this.mode === 'vad' && autoArmed && ready && !document.hidden &&
-      (!this.job || (this.job.continuous && !voiceAssist)) && !this.playbackPhase
-    this.configureVad(listening ? (voiceAssist ? 'single' : 'continuous') : 'off')
+    const { ready, voiceAssist, simultaneous } = this.options()
+    const gatedPlayback = this.playback && (!this.playback.simultaneous || !simultaneous)
+    const gate = this.coolingDown ? 'cooldown' : gatedPlayback ? 'playing' : null
+    const pipelineFree = !this.job && !this.queue.length
+    const listening = this.vadNode && this.mode === 'vad' && autoArmed && !gate && (
+      simultaneous ? this.job?.mode !== 'single' :
+        ready && !document.hidden && (pipelineFree || (!voiceAssist && this.job?.mode !== 'single'))
+    )
+    this.configureVad(listening ? simultaneous ? 'simultaneous' : voiceAssist ? 'single' : 'continuous' : 'off')
     const recording = this.capture?.recorder.state === 'recording'
-    const phase: Phase = this.playbackPhase ?? (
+    const phase: Phase = gate ?? (
       listening ? (this.vadSpeaking ? 'recording' : 'listening') :
       recording ? 'recording' : this.job || this.capture ? 'processing' : 'idle'
     )
-    const enabled = !document.hidden && (phase === 'recording' || phase === 'listening')
-    for (const track of this.stream?.getAudioTracks() ?? []) track.enabled = enabled
+    const enabled = Boolean(listening || (!gate && recording && !document.hidden))
+    for (const track of this.stream?.getAudioTracks() ?? []) {
+      if (track.enabled !== enabled) track.enabled = enabled
+    }
     const queued = this.queue.length
     const inFlight = this.job !== null
-    if (phase !== this.view.phase || queued !== this.view.queued || inFlight !== this.view.inFlight ||
+    const playing = this.playback !== null && !this.coolingDown
+    if (phase !== this.view.phase || queued !== this.view.queued || inFlight !== this.view.inFlight || playing !== this.view.playing ||
       mic !== this.view.mic || autoArmed !== this.view.autoArmed) {
-      this.view = { phase, queued, inFlight, mic, autoArmed }
+      this.view = { phase, queued, inFlight, mic, autoArmed, playing }
       this.render(this.view)
     }
   }
@@ -220,7 +241,7 @@ class AudioRecorder {
       this.syncCapture({ autoArmed: false })
       return
     }
-    if (this.job || !this.options().ready) return
+    if (!this.options().ready || (this.job && !this.options().simultaneous)) return
     try {
       const context = this.context ??= new AudioContext({ sampleRate: VAD_SAMPLE_RATE })
       const resume = context.resume()
@@ -252,20 +273,19 @@ class AudioRecorder {
   }
 
   private receiveVad(message: VadMessage) {
-    if (this.disposed || document.hidden || this.vadMode === 'off' || message.generation !== this.vadGeneration) return
+    const mode = this.vadMode
+    if (this.disposed || mode === 'off' || (document.hidden && mode !== 'simultaneous') ||
+      message.generation !== this.vadGeneration) return
     this.vadSpeaking = message.type === 'speech' || message.continues
     if (message.type === 'speech') this.options().setMessage(null)
     if (message.type === 'discard' && message.retry) this.options().setMessage(RETRY_MESSAGE)
     if (message.type === 'phrase') {
       const audio = wavBlob(message.pcm)
       const { process } = this.options()
-      const job: AudioJob = signal => process(audio, signal)
-      if (this.vadMode === 'single') {
-        void this.run(job)
-      } else {
-        this.queue.push(job)
-        this.drainQueue()
-      }
+      // Freeze echo references at capture time so queued clips don't match future playback.
+      const recent = mode === 'simultaneous' ? this.recentSpokenTexts() : []
+      this.queue.push({ run: signal => process(audio, signal, recent), mode })
+      this.drainQueue()
     }
     this.syncCapture()
   }
@@ -293,7 +313,7 @@ class AudioRecorder {
         if (this.capture !== capture) return
         this.capture = null
         const audio = new Blob(capture.chunks, { type: recorder.mimeType || mimeType })
-        if (audio.size) void this.run(signal => this.options().process(audio, signal))
+        if (audio.size) void this.run(signal => this.options().process(audio, signal, []))
         else {
           this.options().setMessage(RETRY_MESSAGE)
           this.syncCapture()
@@ -334,36 +354,47 @@ class AudioRecorder {
   }
 
   run(job: AudioJob) {
-    if (this.disposed || this.job) return
+    if (this.disposed || this.job || this.queue.length || this.playback) return
     this.command += 1
     this.held = false
     this.discardCapture()
-    return this.process(job, false)
+    return this.process({ run: job, mode: this.options().simultaneous ? 'simultaneous' : 'single' })
   }
 
   private drainQueue() {
-    if (this.disposed || this.job) return
+    const { ready, simultaneous } = this.options()
+    if (this.disposed || this.job || !ready || this.coolingDown ||
+      (this.playback && (!simultaneous || !this.playback.simultaneous))) return
     const next = this.queue.shift()
-    if (next) void this.process(next, true)
+    if (next) void this.process(next)
   }
 
   clearPending() {
     this.command += 1
     this.held = false
     this.queue.length = 0
+    this.playbackQueue.length = 0
+    if (this.playback?.simultaneous) this.playback.controller.abort()
     this.discardCapture()
     this.configureVad('off')
     this.syncCapture()
   }
 
-  private async process(job: AudioJob, continuous: boolean) {
+  private async process(job: QueuedJob) {
     const active = new AbortController()
-    this.job = { controller: active, continuous }
+    this.job = { controller: active, mode: job.mode }
     this.syncCapture()
     this.options().setMessage(null)
     try {
-      const playback = await job(active.signal)
-      if (playback && !active.signal.aborted) await this.play(playback, active.signal)
+      const playback = await job.run(active.signal)
+      if (!playback || active.signal.aborted) return
+      if (job.mode === 'simultaneous') {
+        this.playbackQueue.push(playback)
+        this.updatePlaybackRate()
+        void this.drainPlayback()
+      } else {
+        await this.play(playback, false)
+      }
     } catch (error) {
       if (!active.signal.aborted) {
         this.options().setMessage(error instanceof Error ? error.message : 'ClearStage could not process the phrase.')
@@ -375,17 +406,54 @@ class AudioRecorder {
     }
   }
 
-  private async play(playback: Playback, signal: AbortSignal) {
-    this.discardCapture()
-    this.playbackPhase = 'playing'
+  private async drainPlayback() {
+    if (this.disposed || this.drainingPlayback) return
+    this.drainingPlayback = true
+    try {
+      while (!this.disposed && this.playbackQueue.length) {
+        const clip = this.playbackQueue.shift()!
+        try {
+          await this.play(clip, this.options().simultaneous)
+        } catch (error) {
+          if (!this.disposed && error instanceof Error) this.options().setMessage(error.message)
+        }
+      }
+    } finally {
+      this.drainingPlayback = false
+      this.drainQueue()
+      this.syncCapture()
+    }
+  }
+
+  private updatePlaybackRate() {
+    const player = this.playback?.player
+    if (player && this.playback?.simultaneous) {
+      const rate = this.playbackQueue.length >= 2 ? 1.25 : this.options().playbackRate
+      if (player.playbackRate !== rate) player.playbackRate = rate
+    }
+  }
+
+  private recentSpokenTexts() {
+    const cutoff = performance.now() - ECHO_HISTORY_MS
+    this.recentSpoken = this.recentSpoken.filter(clip => clip.endedAt === null || clip.endedAt >= cutoff)
+    return this.recentSpoken.map(clip => clip.text)
+  }
+
+  private async play(playback: Playback, simultaneous: boolean) {
+    if (!simultaneous) this.discardCapture()
+    const controller = new AbortController()
+    const { signal } = controller
+    this.playback = { controller, simultaneous }
     this.syncCapture()
     let url: string | undefined
     let audio: HTMLAudioElement | undefined
-    let speaking = false
+    let spoken: SpokenClip | undefined
     try {
       const bytes = Uint8Array.from(atob(playback.base64), character => character.charCodeAt(0))
       url = URL.createObjectURL(new Blob([bytes], { type: playback.mime }))
       audio = new Audio(url)
+      this.playback.player = audio
+      this.updatePlaybackRate()
       const player = audio
       await new Promise<void>((resolve, reject) => {
         const done = (error?: Error) => {
@@ -401,8 +469,9 @@ class AudioRecorder {
         player.onended = () => done()
         player.onerror = () => done(audioError)
         player.onplaying = () => {
-          if (speaking || signal.aborted) return
-          speaking = true
+          if (spoken || signal.aborted) return
+          spoken = { text: playback.text, endedAt: null }
+          this.recentSpoken = [...this.recentSpoken.slice(-1), spoken]
           playback.setSpeaking(true)
         }
         void player.play().catch(() => done(audioError))
@@ -415,13 +484,17 @@ class AudioRecorder {
         audio.load()
       }
       if (url) URL.revokeObjectURL(url)
-      if (speaking && !this.disposed) playback.setSpeaking(false)
-      if (!this.disposed) {
-        this.playbackPhase = 'cooldown'
+      if (spoken) {
+        spoken.endedAt = performance.now()
+        if (!this.disposed) playback.setSpeaking(false)
+      }
+      if (!this.disposed && (!simultaneous || !this.options().simultaneous)) {
+        this.coolingDown = true
         this.syncCapture()
         await new Promise<void>(resolve => window.setTimeout(resolve, ECHO_COOLDOWN_MS))
       }
-      this.playbackPhase = null
+      this.coolingDown = false
+      this.playback = null
     }
   }
 
@@ -436,7 +509,9 @@ class AudioRecorder {
   dispose() {
     this.disposed = true
     this.job?.controller.abort()
+    this.playback?.controller.abort()
     this.queue.length = 0
+    this.playbackQueue.length = 0
     this.discardCapture()
     this.disconnectVad()
     this.stream?.getTracks().forEach(track => track.stop())

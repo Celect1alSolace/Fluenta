@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from time import perf_counter
@@ -153,6 +154,18 @@ def parse_model_phrase(output: str) -> ModelPhrase:
 
 def speech_words(text: str) -> list[str]:
     return WORD.findall(unicodedata.normalize("NFKC", text).casefold().translate(str.maketrans("’‘ʼ", "'''")))
+
+
+def matches_speaker_echo(text: str, recent_spoken_texts: list[str]) -> bool:
+    if not recent_spoken_texts:
+        return False
+    heard = speech_words(text)
+    if not heard:
+        return False
+    spoken = Counter(word for clip in recent_spoken_texts for word in speech_words(clip))
+    # Count repeated words at most as many times as they were heard in playback.
+    overlap = (Counter(heard) & spoken).total()
+    return overlap * 100 >= len(heard) * 65
 
 
 def verbatim_text(raw: str, proposed: str, keywords: str) -> str:
@@ -351,6 +364,7 @@ class Pipeline:
     def process(self, upload: bytes, options: PhraseOptions) -> PhraseResult:
         start = perf_counter()
         raw = ""
+        echo_filtered = False
         phrase = low_phrase()
         try:
             pcm = decode_pcm(upload)
@@ -362,7 +376,8 @@ class Pipeline:
                 raw = transcription.text.strip()
                 language = transcription.language
                 phrase = low_phrase(language)
-                if reliable_transcript(transcription):
+                echo_filtered = matches_speaker_echo(raw, options.recent_spoken_texts)
+                if not echo_filtered and reliable_transcript(transcription):
                     phrase = self.clarify(raw, language, options)
             except Exception as exc:
                 LOG.exception("Local transcription or clarification failed")
@@ -380,6 +395,7 @@ class Pipeline:
         return PhraseResult(
             **phrase.model_dump(),
             raw_transcript=raw,
+            echo_filtered=echo_filtered,
             audio_base64=base64.b64encode(mp3).decode("ascii") if mp3 else None,
             audio_mime="audio/mpeg" if mp3 else None,
             latency_ms=Timings(ai=ai_ms, tts=tts_ms, total=elapsed_ms(start)),
@@ -421,6 +437,7 @@ class FastPipeline:
     def process(self, upload: bytes, options: FastPhraseOptions) -> FastPhraseResult:
         start = perf_counter()
         raw = ""
+        echo_filtered = False
         clarified = None
         try:
             pcm = decode_pcm(upload)
@@ -430,7 +447,8 @@ class FastPipeline:
             try:
                 transcription = self.pipeline.transcribe(pcm, options.slide_context, "en")
                 raw = transcription.text.strip()
-                if reliable_transcript(transcription):
+                echo_filtered = matches_speaker_echo(raw, options.recent_spoken_texts)
+                if not echo_filtered and reliable_transcript(transcription):
                     cleaned = fast_cleanup(raw)
                     if len(cleaned) <= 600 and any(char.isalpha() for char in cleaned):
                         clarified = cleaned
@@ -450,6 +468,7 @@ class FastPipeline:
             tts_ms = elapsed_ms(tts_start)
         return FastPhraseResult(
             raw_transcript=raw,
+            echo_filtered=echo_filtered,
             clarified_text=clarified,
             translated_text=clarified,
             confidence="high" if clarified else "low",

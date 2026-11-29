@@ -19,6 +19,9 @@ export const PROFILES = { braces: 'Braces', fast_mumbled: 'Fast / Mumbled', heav
 
 export type Language = keyof typeof LANGUAGES
 export type CaptureMode = 'hold' | 'toggle' | 'vad'
+export type DeliveryMode = 'simultaneous' | 'turn'
+export const PLAYBACK_SPEEDS = { '1': '1.0×', '1.15': '1.15×', '1.25': '1.25×' } as const
+export type PlaybackSpeed = keyof typeof PLAYBACK_SPEEDS
 export type Confidence = 'high' | 'medium' | 'low'
 export type Timings = { ai: number; tts: number; total: number }
 export type FastTimings = { asr: number; tts: number; total: number }
@@ -34,6 +37,8 @@ export type Settings = {
   notes: string
   keywords: string
   capture: CaptureMode
+  delivery: DeliveryMode
+  playbackSpeed: PlaybackSpeed
   sensitivity: number
 }
 
@@ -48,6 +53,8 @@ export const DEFAULT_SETTINGS: Settings = {
   notes: '',
   keywords: '',
   capture: 'hold',
+  delivery: 'simultaneous',
+  playbackSpeed: '1.15',
   sensitivity: 60,
 }
 
@@ -57,6 +64,7 @@ export type Phrase = {
   translated_text: string | null
   summary_bullet: string | null
   confidence: Confidence
+  echo_filtered?: boolean
   detected_language: string
   audio_base64: string | null
   audio_mime: 'audio/mpeg' | null
@@ -123,7 +131,7 @@ function audioFilename(audio: Blob) {
   return audio.type.startsWith('audio/mp4') ? 'phrase.mp4' : 'phrase.webm'
 }
 
-export function processAudio(audio: Blob, settings: Settings, bullets: string[], signal: AbortSignal) {
+export function processAudio(audio: Blob, settings: Settings, bullets: string[], signal: AbortSignal, recentSpokenTexts: string[] = []) {
   const form = new FormData()
   form.set('audio', audio, audioFilename(audio))
   form.set('voice_assist', String(settings.voiceAssist))
@@ -135,16 +143,20 @@ export function processAudio(audio: Blob, settings: Settings, bullets: string[],
   form.set('slide_context', settings.keywords)
   form.set('speaker_profile', JSON.stringify({ preset: settings.profile, notes: settings.notes }))
   form.set('recent_bullets', JSON.stringify(bullets.slice(-5)))
+  if (recentSpokenTexts.length) form.set('recent_spoken_texts', JSON.stringify(recentSpokenTexts))
   return request<Phrase>('/api/process-audio', { method: 'POST', body: form, signal })
 }
 
-export function fastRevoice(audio: Blob, settings: Settings, voice: FastVoice, bullets: string[], id: string, signal: AbortSignal) {
+export function fastRevoice(
+  audio: Blob, settings: Settings, voice: FastVoice, bullets: string[], id: string, signal: AbortSignal, recentSpokenTexts: string[] = [],
+) {
   const form = new FormData()
   form.set('audio', audio, audioFilename(audio))
   form.set('voice_assist', String(settings.voiceAssist))
   form.set('voice_preset', voice)
   form.set('slide_context', settings.keywords)
   form.set('recent_bullets', JSON.stringify(bullets.slice(-5)))
+  if (recentSpokenTexts.length) form.set('recent_spoken_texts', JSON.stringify(recentSpokenTexts))
   return request<FastPhrase>('/api/fast-revoice', {
     method: 'POST', headers: { 'X-ClearStage-Request-Id': id }, body: form, signal,
   })

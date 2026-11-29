@@ -4,7 +4,7 @@ import {
   type Confidence, type DemoPreset, type FastPhrase, type FastSummary, type FastTimings, type FastVoice,
   type Language, type Phrase, type Repair, type Settings, type Timings,
 } from './api'
-import { SelectField, SetupDrawer } from './SetupDrawer'
+import { DeliveryToggle, SelectField, SetupDrawer } from './SetupDrawer'
 import { RepairStrip, Waveform } from './Stage'
 import { RETRY_MESSAGE, useAudioRecorder, type Playback } from './hooks/useAudioRecorder'
 import { useHealth } from './hooks/useHealth'
@@ -60,6 +60,7 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
   const stage = useStageSocket('presenter', fast, receiveSummary)
   const health = useHealth()
   const [settings, setSettings] = useState(DEFAULT_SETTINGS)
+  const simultaneous = settings.capture === 'vad' && settings.delivery === 'simultaneous'
   const [fastVoice, setFastVoice] = useState<FastVoice>('keynote_male')
   const [setup, setSetup] = useState(false)
   const [demoVisible, setDemoVisible] = useState(false)
@@ -99,6 +100,7 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
   }
 
   function accept(result: Phrase | FastPhrase, withVoice: boolean, demo: string | null): Playback | null {
+    if (result.echo_filtered) return null
     const version = sessionVersion.current
     setTelemetry(result.latency_ms)
     setConfidence(result.confidence)
@@ -121,7 +123,6 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
       ...previous,
       latest_sentence: sentence,
       bullets: result.summary_bullet ? [...previous.bullets, result.summary_bullet].slice(-5) : previous.bullets,
-      speaking: false,
       repair: showRepair ? lastRepair.current : null,
     }), { demoBullet: demo ? result.summary_bullet ?? undefined : undefined })
     if (!withVoice) return null
@@ -132,6 +133,7 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
     return {
       base64: result.audio_base64,
       mime: result.audio_mime,
+      text: sentence,
       setSpeaking: speaking => {
         if (sessionVersion.current === version) stage.update(previous => ({ ...previous, speaking }))
       },
@@ -143,13 +145,15 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
     sensitivity: settings.sensitivity,
     ready,
     voiceAssist: settings.voiceAssist,
-    process: async (audio, signal) => {
+    simultaneous,
+    playbackRate: Number(settings.playbackSpeed),
+    process: async (audio, signal, recentSpokenTexts) => {
       const version = sessionVersion.current
       if (fast) {
         const id = crypto.randomUUID()
         pendingSummaries.current.set(id, false)
         try {
-          const result = await fastRevoice(audio, settings, fastVoice, stage.snapshotRef.current.bullets, id, signal)
+          const result = await fastRevoice(audio, settings, fastVoice, stage.snapshotRef.current.bullets, id, signal, recentSpokenTexts)
           if (signal.aborted || sessionVersion.current !== version) {
             finishSummary(id)
             return null
@@ -165,7 +169,7 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
           throw error
         }
       }
-      const result = await processAudio(audio, settings, stage.snapshotRef.current.bullets, signal)
+      const result = await processAudio(audio, settings, stage.snapshotRef.current.bullets, signal, recentSpokenTexts)
       if (signal.aborted || sessionVersion.current !== version) return null
       return accept(result, settings.voiceAssist, null)
     },
@@ -256,7 +260,8 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
     recorder.mic === 'requesting' ? 'Waiting for mic permission' : recorder.mic === 'ready' ? 'Mic ready' : 'Mic off'
   const captureButton = settings.capture === 'vad' ? (recorder.autoArmed ? 'Stop listening' : 'Start listening') :
     recorder.phase === 'recording' ? 'Stop recording' : 'Start recording'
-  const captureHint = settings.capture === 'vad' ? 'Speak naturally and pause to send.' :
+  const captureHint = simultaneous ? 'Keep speaking while ClearStage plays your voice-over.' :
+    settings.capture === 'vad' ? 'Speak naturally and pause to send.' :
     settings.capture === 'hold' ? 'Hold Space or use the microphone button.' : 'Press Space to start and stop.'
   const stageStatus = stage.connected ? 'Stage connected' : 'Stage reconnecting'
 
@@ -294,9 +299,13 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
                 <h2 id="capture-heading">Microphone</h2>
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   {recorder.queued > 0 && <span className="status-chip muted" role="status">Queued: {recorder.queued}</span>}
+                  {recorder.playing && !micMuted && <span className="status-chip" role="status">Voice-over playing</span>}
                   <span className={'status-chip capture-status phase-' + recorder.phase}><i />{captureLabel}</span>
                 </div>
               </header>
+              {settings.capture === 'vad' && (
+                <DeliveryToggle value={settings.delivery} change={value => change('delivery', value)} />
+              )}
               <div className="capture-control">
                 <Waveform active={recorder.phase === 'recording' || recorder.phase === 'listening'} />
                 <button className={'mic-button' + (recorder.phase === 'recording' ? ' mic-recording' : '')}
@@ -390,7 +399,8 @@ export function Presenter({ fast, switchMode }: { fast: boolean; switchMode: () 
             {!demoError && !presets.length && <p className="muted">Loading demo presets…</p>}
             <div className="demo-actions">
               {presets.map((preset, index) => (
-                <button className="button secondary" type="button" key={preset.id} disabled={busy || recorder.inFlight || (fast && !stage.connected)} onClick={() => demo(preset)}>
+                <button className="button secondary" type="button" key={preset.id}
+                  disabled={busy || recorder.inFlight || recorder.playing || (fast && !stage.connected)} onClick={() => demo(preset)}>
                   <span>Act {index + 1}</span>{preset.title}
                 </button>
               ))}

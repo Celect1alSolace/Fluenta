@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { ENGINES, INPUT_LANGUAGES, PROFILES, TONES, VOICES, type Settings, type StageSnapshot } from './api'
+import { ENGINES, INPUT_LANGUAGES, PLAYBACK_SPEEDS, PROFILES, TONES, VOICES, type DeliveryMode, type Settings, type StageSnapshot } from './api'
 
 type Props = {
   open: boolean
@@ -35,6 +35,22 @@ const CAPTURE_MODES: Record<Settings['capture'], string> = {
   vad: 'Auto-Pause',
 }
 
+const DELIVERY_MODES: Record<DeliveryMode, string> = {
+  simultaneous: 'Simultaneous (Continuous)',
+  turn: 'Turn-by-Turn (Echo Gate)',
+}
+
+export function DeliveryToggle({ value, change }: { value: DeliveryMode; change: (value: DeliveryMode) => void }) {
+  return (
+    <div className="delivery-toggle" role="group" aria-label="Delivery mode">
+      {(Object.entries(DELIVERY_MODES) as [DeliveryMode, string][]).map(([mode, label]) => (
+        <button className="button secondary" type="button" key={mode} aria-pressed={value === mode}
+          onClick={() => change(mode)}>{label}</button>
+      ))}
+    </div>
+  )
+}
+
 export function SetupDrawer({ open, onClose, settings, change, stage, changeStage, repairVisible, toggleRepair, edgeVersion, fast }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
@@ -52,14 +68,21 @@ export function SetupDrawer({ open, onClose, settings, change, stage, changeStag
         <section className="drawer-section">
           <h3>Capture</h3>
           <SelectField label="Capture mode" value={settings.capture} choices={CAPTURE_MODES} change={value => change('capture', value)} />
-          {settings.capture === 'vad' && (
+          {settings.capture === 'vad' && <>
+            <DeliveryToggle value={settings.delivery} change={value => change('delivery', value)} />
+            {settings.delivery === 'simultaneous' && (
+              <SelectField label="Playback speed" value={settings.playbackSpeed} choices={PLAYBACK_SPEEDS}
+                change={value => change('playbackSpeed', value)} />
+            )}
             <label className="field">
               <span className="field-value">Mic sensitivity <output>{settings.sensitivity}%</output></span>
               <input type="range" aria-label="Mic sensitivity" min={0} max={100} step={1} value={settings.sensitivity}
                 onChange={event => change('sensitivity', event.target.valueAsNumber)} />
-              <small>At least 0.5 s of speech, followed by 0.7 s of quiet.</small>
+              <small>{settings.delivery === 'simultaneous'
+                ? 'Sends after 0.55 s of quiet or every 3.5 s during continuous speech.'
+                : 'At least 0.5 s of speech, followed by 0.7 s of quiet.'}</small>
             </label>
-          )}
+          </>}
         </section>
         {!fast && <section className="drawer-section">
           <h3>Voice and language</h3>

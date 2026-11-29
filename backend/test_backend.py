@@ -11,7 +11,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from .ai_service import FastPipeline, Pipeline, Transcript, decode_pcm, parse_model_phrase, verbatim_text
+from .ai_service import FastPipeline, Pipeline, Transcript, decode_pcm, matches_speaker_echo, parse_model_phrase, verbatim_text
 from .config import DEMO_CACHE, MAX_UPLOAD_BYTES, ORIGIN, SAMPLE_RATE, WHISPER_FULL, WHISPER_QUANTIZED
 from .main import app
 from .schemas import FastPhraseOptions, PhraseOptions
@@ -31,6 +31,15 @@ VALID_PHRASE = json.dumps(
 
 
 class ModelTests(unittest.TestCase):
+    def test_echo_overlap_counts_normalized_words_at_the_threshold(self):
+        spoken = ["ONE two three four five six seven", "eight nine ten eleven twelve thirteen"]
+        transcript = "one two three four five six seven eight nine ten eleven twelve thirteen a b c d e f g"
+        self.assertTrue(matches_speaker_echo(transcript, spoken))
+        self.assertFalse(matches_speaker_echo(transcript + " h", spoken))
+        self.assertTrue(matches_speaker_echo("O‘ZBEKCHA, so‘zlar.", ["o'zbekcha so'zlar"]))
+        self.assertFalse(matches_speaker_echo("one one one two two two", ["one two"]))
+        self.assertFalse(matches_speaker_echo("", spoken))
+
     def test_fast_foreground_cleans_speech_without_calling_qwen(self):
         pipeline = Pipeline()
         fast = FastPipeline(pipeline)
@@ -254,16 +263,45 @@ class APITests(unittest.TestCase):
                     data={
                         "voice_assist": "true", "target_language": "uz", "source_language": "ru",
                         "recent_bullets": '["First bullet"]', "slide_context": "ClearStage", "tone": "natural",
+                        "recent_spoken_texts": '["Previous slide"]',
                         "speaker_profile": '{"preset":"braces"}', "tts_engine": "omnivoice", "voice_preset": "keynote_male",
                     },
                 )
                 self.assertEqual(response.status_code, 200, response.text)
                 parsed = response.json()
                 self.assertEqual(parsed["confidence"], "high")
+                self.assertFalse(parsed["echo_filtered"])
                 self.assertEqual(parsed["summary_bullet"], "ClearStage reads the speaker’s words aloud.")
                 self.assertIsNone(parsed["audio_base64"])
                 self.assertIsNone(parsed["audio_mime"])
                 self.assertEqual(transcribe.call_args.args[2], "ru")
+
+    def test_both_endpoints_drop_echo_before_generation(self):
+        clip = browser_audio(decode_pcm(ENGLISH_SAMPLE.read_bytes()), "webm")
+        transcript = Transcript("ClearStage reads my words aloud.", "en", 0.01, -0.15)
+        with (
+            patch.object(Pipeline, "transcribe", return_value=transcript),
+            patch.object(Pipeline, "clarify") as clarify,
+            patch.object(Pipeline, "synthesize") as synthesize,
+            patch.object(app.state.fast.tts, "speak") as fast_speak,
+            patch.object(FastPipeline, "summarize") as summarize,
+        ):
+            for endpoint in ("process-audio", "fast-revoice"):
+                with self.subTest(endpoint=endpoint):
+                    response = self.client.post(
+                        f"/api/{endpoint}",
+                        files={"audio": ("clip.webm", clip, "audio/webm")},
+                        data={"voice_assist": "true", "recent_spoken_texts": json.dumps([transcript.text])},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    self.assertEqual(result["confidence"], "low")
+                    self.assertTrue(result["echo_filtered"])
+                    for field in ("clarified_text", "translated_text", "summary_bullet", "audio_base64"):
+                        self.assertIsNone(result[field])
+                    self.assertNotIn("X-ClearStage-Request-Id", response.headers)
+            for generation in (clarify, synthesize, fast_speak, summarize):
+                generation.assert_not_called()
 
     def test_invalid_uploads(self):
         path = "/api/process-audio"

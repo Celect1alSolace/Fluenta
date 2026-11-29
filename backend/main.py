@@ -169,10 +169,14 @@ async def health(request: Request):
     }
 
 
-def phrase_options(fields: dict) -> PhraseOptions:
-    for key in ("speaker_profile", "recent_bullets"):
+def decode_json_fields(fields: dict, *keys: str) -> None:
+    for key in keys:
         if key in fields:
             fields[key] = json.loads(fields[key])
+
+
+def phrase_options(fields: dict) -> PhraseOptions:
+    decode_json_fields(fields, "speaker_profile", "recent_bullets", "recent_spoken_texts")
     return PhraseOptions.model_validate(fields)
 
 
@@ -188,7 +192,7 @@ async def read_audio_form(request: Request) -> tuple[bytes, dict]:
                 raise UploadTooLarge("Audio request is too large")
             yield chunk
 
-    parser = MultiPartParser(request.headers, bounded_stream(), max_files=1, max_fields=9, max_part_size=16 * 1024)
+    parser = MultiPartParser(request.headers, bounded_stream(), max_files=1, max_fields=10, max_part_size=16 * 1024)
     try:
         form = await parser.parse()
     except UploadTooLarge as exc:
@@ -267,8 +271,7 @@ async def fast_revoice(request: Request, response: Response, background: Backgro
         try:
             supplied_id = request.headers.get(REQUEST_ID_HEADER)
             request_id = str(UUID(supplied_id)) if supplied_id else str(uuid4())
-            if "recent_bullets" in fields:
-                fields["recent_bullets"] = json.loads(fields["recent_bullets"])
+            decode_json_fields(fields, "recent_bullets", "recent_spoken_texts")
             options = FastPhraseOptions.model_validate(fields)
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=422, detail="Invalid fast phrase options") from exc

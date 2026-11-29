@@ -35,6 +35,7 @@ class PhraseOptions(BaseModel):
     slide_context: str = Field(default="", max_length=600)
     speaker_profile: SpeakerProfile = Field(default_factory=SpeakerProfile)
     recent_bullets: list[Bullet] = Field(default_factory=list, max_length=5)
+    recent_spoken_texts: list[Sentence] = Field(default_factory=list, max_length=2)
 
 
 class ModelPhrase(BaseModel):
@@ -61,6 +62,7 @@ class Timings(BaseModel):
 
 class PhraseResult(ModelPhrase):
     raw_transcript: str
+    echo_filtered: bool = False
     audio_base64: str | None
     audio_mime: Literal["audio/mpeg"] | None
     latency_ms: Timings
@@ -73,6 +75,7 @@ class FastPhraseOptions(BaseModel):
     voice_preset: FastVoicePreset = "keynote_male"
     slide_context: str = Field(default="", max_length=600)
     recent_bullets: list[Bullet] = Field(default_factory=list, max_length=5)
+    recent_spoken_texts: list[Sentence] = Field(default_factory=list, max_length=2)
 
 
 class FastTimings(BaseModel):
@@ -83,6 +86,7 @@ class FastTimings(BaseModel):
 
 class FastPhraseResult(ModelPhrase):
     raw_transcript: str
+    echo_filtered: bool = False
     detected_language: Literal["en"] = "en"
     summary_bullet: None = None
     audio_base64: str | None

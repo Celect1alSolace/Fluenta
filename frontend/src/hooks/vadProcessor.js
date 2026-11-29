@@ -1,7 +1,6 @@
-const FRAME_SIZE = Math.round(sampleRate * 0.02)
-const PRE_ROLL_SIZE = 12 * FRAME_SIZE
-const MIN_SPEECH_FRAMES = 25
-const SILENCE_FRAMES = 35
+const FRAME_SIZE = Math.round(sampleRate * 0.01)
+const PRE_ROLL_SIZE = 24 * FRAME_SIZE
+const MIN_SPEECH_FRAMES = 50
 const MAX_CLIP_SIZE = Math.floor(sampleRate * 6 / FRAME_SIZE) * FRAME_SIZE
 
 class VadProcessor extends AudioWorkletProcessor {
@@ -15,6 +14,8 @@ class VadProcessor extends AudioWorkletProcessor {
       if (this.generation !== data.generation) this.reset()
       this.generation = data.generation
       this.mode = data.mode
+      this.silenceFrames = this.mode === 'simultaneous' ? 55 : 70
+      this.clipLimit = this.mode === 'simultaneous' ? 350 * FRAME_SIZE : MAX_CLIP_SIZE
       this.threshold = 0.054 - 0.0005 * data.sensitivity
     }
   }
@@ -64,12 +65,12 @@ class VadProcessor extends AudioWorkletProcessor {
       this.quietFrames = voiced ? 0 : this.quietFrames + 1
       this.clip.set(this.frame, this.clipLength)
       this.clipLength += FRAME_SIZE
-      const atLimit = this.clipLength === MAX_CLIP_SIZE
-      if (atLimit || this.quietFrames === SILENCE_FRAMES) {
+      const atLimit = this.clipLength === this.clipLimit
+      if (atLimit || this.quietFrames === this.silenceFrames) {
         // A tail after a hard cut belongs to the speech that already met the minimum.
         const accepted = this.speechFrames >= MIN_SPEECH_FRAMES || (this.continuation && this.speechFrames > 0)
-        const continues = atLimit && this.quietFrames < SILENCE_FRAMES &&
-          (this.mode === 'continuous' || !accepted)
+        const continues = atLimit && this.quietFrames < this.silenceFrames &&
+          (this.mode !== 'single' || !accepted)
         this.finish(accepted, continues)
       }
     }
